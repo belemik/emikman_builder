@@ -36,7 +36,7 @@ export type BResult=typeof boundary&({kind:'committed';receipt:BReceipt;operatio
  {kind:'project';project:ProjectMetadataSnapshot;recoveryState:string}|{kind:'project-page';projects:readonly ProjectMetadataSnapshot[];nextCursor:null;recoveryState:string}|
  {kind:'site-manifest';projectRevision:ProjectRevisionReferenceDTO;site:PersistedSite|null;shell?:SiteShell}|
  {kind:'web-page-list';documents:readonly WebPageDocumentSummary[];truncated:boolean}|
- {kind:'web-page';projectRevision:ProjectRevisionReferenceDTO;document:WebPageDocumentHead & {payload:Uint8Array};recoveryState:string}|
+ {kind:'web-page';projectRevision:ProjectRevisionReferenceDTO;document:WebPageDocumentHead & {payload:Uint8Array};recoveryState:string;projectName?:string}|
  {kind:'revision';revision:ProjectRevisionView;recoveryState:string}|{kind:'revision-page';revisions:readonly ProjectRevisionView[];nextCursor:null;recoveryState:string});
 export type BSqliteContention = 'SQLITE_BUSY' | 'SQLITE_LOCKED';
 export type BFault='after-snapshot'|'after-intent'|'before-main'|'after-web-project'|'after-web-page-payload'|'after-revision'|'after-head'|'after-receipt'|'after-status'|'after-audit'|'before-commit'|'after-main-commit'|'after-ledger-commit';
@@ -86,6 +86,10 @@ export class BTestRepository {
  }
  private revisionRow(account:string,projectId:string,id:string):BRow|undefined {return this.database.prepare('SELECT * FROM revisions WHERE account=? AND project_id=? AND id=?').get(account,projectId,id);}
  private head(account:string,projectId:string):BRow|undefined {return this.database.prepare('SELECT r.* FROM projects p JOIN revisions r ON r.id=p.head AND r.account=p.account AND r.project_id=p.id WHERE p.account=? AND p.id=?').get(account,projectId);}
+ matchesActiveProjectHead(account:string,projectId:string,revisionId:string,digest:string):boolean {
+  const current=this.head(account,projectId);
+  return current?.lifecycle==='active'&&current.id===revisionId&&current.digest===digest;
+ }
  private manifest(r:BRow):BManifest {
   const nullable=(k:string)=>r[k]===null?null:text(r,k),pid=nullable('product_id'),pv=nullable('product_version');if((pid===null)!==(pv===null))throw Error('B_PRODUCT');
   const m:CanonicalProjectManifestV1={modelId:'zarya.project-envelope',modelVersion:'1.0.0',canonicalizationProfile:'zarya.project-manifest.jcs/v1',projectId:text(r,'project_id'),revision:{id:text(r,'id'),parentId:nullable('parent_id'),restoreOf:nullable('restore_id'),sequence:number(r,'sequence'),createdAt:text(r,'created_at'),actorRef:text(r,'actor')},content:{metadata:{name:text(r,'name'),description:text(r,'description'),defaultProjectType:pid===null||pv===null?null:{id:pid,definitionVersion:pv}},permittedSourceRefs:[],designDefaultsRef:null,works:[],documentHeads:[]}};
@@ -304,7 +308,8 @@ export class BTestRepository {
   if(op===READ_WEB_PAGE) {
    if(head.lifecycle!=='active'||r.lifecycle!=='active')return fail('denied');
    const document=this.webPages?.read(account,project,ref.id,str(d.documentId));
-   return document?{...boundary,kind:'web-page',projectRevision:this.ref(r),document,recoveryState}:fail('denied');
+   return document?{...boundary,kind:'web-page',projectRevision:this.ref(r),document,recoveryState,
+    ...(this.options.webPageProfile==='site-components-v1'?{projectName:this.meta(r).name}:{})}:fail('denied');
   }
   return {...boundary,kind:'revision',revision:this.view(r),recoveryState};
  }

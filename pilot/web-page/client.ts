@@ -13,11 +13,13 @@ import { PROJECT_INGEST_TEST_PROFILE } from '../../server/projects/ingest-profil
 import { WEB_PAGE_MAX_BYTES } from '../../src/web-page/validate';
 import { COMPONENT_PAGE_VERSION, validateEditablePage, type EditableWebPage } from '../../src/web-page/component-page';
 import { COMPONENT_PAGE_CONTEXT } from '../../src/web-page/component-page-pins';
+import { HEADING_APPLY, HEADING_APPLY_PROFILE, type HeadingApproval, type HeadingProposal } from '../../src/projects/heading-proposal.dto';
 
 export type Locator = { readonly revision: ProjectRevisionReferenceDTO; readonly documentId: string };
 export type PinnedContext = { readonly contract: '0.1' | '0.2'; readonly validator: string; readonly renderer: string; readonly assetCatalog: string };
 export type Confirmed = Locator & { readonly revisionId: string; readonly sha256: string; readonly context: PinnedContext };
-export type Command = Readonly<{ op: CWebOperation; bytes: string }>;
+export type HeadingCommand = Readonly<{ op: typeof HEADING_APPLY; bytes: string; ticket: string; approval: HeadingApproval }>;
+export type Command = Readonly<{ op: CWebOperation; bytes: string }> | HeadingCommand;
 export type BrowserSession = Readonly<{ handle: string; accountTag: string }>;
 
 const record = (value: unknown): Record<string, unknown> | null =>
@@ -70,21 +72,24 @@ export async function dispatch(token: string, command: Command, status = false, 
     method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000),
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
-      'x-test-decoder-profile': webDecoder(command.op) ?? PROJECT_INGEST_TEST_PROFILE.id },
+      'x-test-decoder-profile': command.op === HEADING_APPLY ? HEADING_APPLY_PROFILE : webDecoder(command.op) ?? PROJECT_INGEST_TEST_PROFILE.id },
     body: command.bytes,
   });
   const envelope = record(await response.json());
   if (envelope?.scope !== WEB_PAGE_WORKSPACE_HTTP_SCOPE) throw Error('C_SCOPE');
   const result = record(envelope.result);
   if (result?.kind === 'receipt-expired') {
-    if (status && response.status === 410 && (command.op === CREATE_WEB_PAGE_PROJECT || isWebPageSave(command.op))) return result;
+    if (status && response.status === 410 && (command.op === CREATE_WEB_PAGE_PROJECT || isWebPageSave(command.op) || command.op === HEADING_APPLY)) return result;
     throw Error('C_RESULT_UNCONFIRMED');
   }
   if (result && (response.ok || response.status === 409 || response.status === 422)) return result;
   // C_CAPACITY is emitted by acquire() before this request reaches Storage.
   // A full queue on the status endpoint says nothing about the original write.
-  if (!status && (command.op === SITE_WRITE || command.op === SHELL_WRITE || isWebPageSave(command.op)) && response.status === 503 && !result
-    && envelope.error === 'C_CAPACITY' && envelope.outcome === 'UNKNOWN_OUTCOME') return { kind: 'not-admitted' };
+  if (!status && response.status === 503 && !result && envelope.outcome === 'UNKNOWN_OUTCOME'
+    && ((command.op === HEADING_APPLY && (envelope.error === 'C_CAPACITY' || envelope.error === 'C_QUEUE'))
+      || ((command.op === SITE_WRITE || command.op === SHELL_WRITE || isWebPageSave(command.op)) && envelope.error === 'C_CAPACITY'))) {
+    return { kind: 'not-admitted' };
+  }
   if (response.status === 400 && envelope.error === 'C_COMMAND') return { kind: 'invalid' };
   if (response.status === 401 && envelope.error === 'C_SESSION') {
     return { kind: 'session-expired', notAdmitted: !status && envelope.outcome === 'NOT_ADMITTED' };
@@ -179,6 +184,35 @@ export function savePage(revision: ProjectRevisionReferenceDTO, documentId: stri
   return writeDocument(operation, revision, documentId, JSON.stringify(page));
 }
 
+export function approveHeading(ticket: string, proposal: HeadingProposal): HeadingCommand {
+  const match = /^([A-Za-z0-9_-]+)\.[0-9a-f]{64}$/u.exec(ticket);
+  if (!match || ticket.length > 4096) throw Error('INVALID_CANDIDATE');
+  const data = Uint8Array.from(atob(match[1].replaceAll('-', '+').replaceAll('_', '/')), value => value.charCodeAt(0));
+  const sealed = record(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)));
+  if (!sealed || Object.keys(sealed).length !== 8 || sealed.kind !== 'proposal' || sealed.validation !== 'passed'
+    || sealed.contract !== proposal.contract || JSON.stringify(sealed.pin) !== JSON.stringify(proposal.pin)
+    || JSON.stringify(sealed.scopeDiff) !== JSON.stringify(proposal.scopeDiff) || !hex(sealed.candidateSha256)
+    || typeof sealed.expiresAt !== 'number' || !Number.isSafeInteger(sealed.expiresAt)
+    || typeof sealed.nonce !== 'string' || !/^[0-9a-f]{32}$/u.test(sealed.nonce)) throw Error('INVALID_CANDIDATE');
+  const approval: HeadingApproval = { ...proposal, candidateSha256: sealed.candidateSha256, expiresAt: sealed.expiresAt, nonce: sealed.nonce };
+  return { op: HEADING_APPLY, approval, ticket, bytes: JSON.stringify({ ticket, approved: true }) };
+}
+
+export async function confirmHeadingSave(result: Record<string, unknown>, command: HeadingCommand) {
+  const { approval, ticket } = command;
+  const receipt = record(result.receipt);
+  const revision = reference(receipt?.revision);
+  const project = approval.pin.projectRevision;
+  const key = await digest(new TextEncoder().encode(ticket));
+  if (result.kind !== 'committed' || !revision || receipt?.operation !== (approval.contract === '0.2' ? SAVE_COMPONENT_PAGE : SAVE_WEB_PAGE)
+    || revision.projectId !== project.projectId || revision.id === project.id || receipt.projectId !== project.projectId
+    || receipt.parentRevisionId !== project.id || receipt.idempotencyKey !== 'ai-heading-' + key) throw Error('AI_RECEIPT');
+  const confirmed = confirmedPage(revision, receipt.document);
+  if (confirmed.documentId !== approval.pin.documentId || confirmed.revisionId === approval.pin.documentRevisionId
+    || confirmed.sha256 !== approval.candidateSha256 || confirmed.context.contract !== approval.contract) throw Error('AI_RECEIPT_DIGEST');
+  return confirmed;
+}
+
 function writeDocument(op: typeof ADD_WEB_PAGE_DOCUMENT | typeof SAVE_WEB_PAGE | typeof SAVE_COMPONENT_PAGE,
   revision: ProjectRevisionReferenceDTO, documentId: string | null, payload: string): Command {
   return { op, bytes: JSON.stringify({
@@ -253,5 +287,6 @@ export async function openPage(result: Record<string, unknown>, locator: Locator
   if (bytes.length > WEB_PAGE_MAX_BYTES || confirmed.sha256 !== await digest(bytes)) throw Error('C_WEB_DIGEST');
   const validated = validateEditablePage(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
   if (!validated.valid || validated.value.version !== confirmed.context.contract) throw Error('C_WEB_VALIDATION');
-  return { confirmed, page: validated.value };
+  const projectName = typeof result.projectName === 'string' && result.projectName.trim() ? result.projectName : undefined;
+  return { confirmed, page: validated.value, projectName };
 }

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import eventTemplate from '../../tests/fixtures/web-page/event.valid.json';
 import type { WebPageV01 } from './contract';
 import {
@@ -9,16 +9,28 @@ import type { WebPageIssue } from './validate';
 
 type TextDraft = Pick<TextSection, 'heading' | 'body'>;
 export type PageDraft = Readonly<{ hero?: TextDraft; sections: readonly (TextDraft & { id: string })[] }>;
+export type ConfirmedHeading = Readonly<{ revisionId: string; before: string; after: string }>;
 type Storage = {
   onApply: (page: EditableWebPage, draft: PageDraft | null) => void;
   onDraftChange: (draft: PageDraft | null) => void;
   locked: boolean;
   savedVersion: EditableWebPage['version'];
+  confirmedHeading?: ConfirmedHeading;
 };
 
 const heroText = (page: EditableWebPage): TextDraft => ({ heading: page.hero.heading, body: page.hero.body.text });
 const sectionsOf = (page: EditableWebPage) => page.version === '0.2' ? page.sections : [];
 const differs = (a: TextDraft, b: TextDraft) => a.heading !== b.heading || a.body !== b.body;
+export function syncConfirmedHeading<T extends EditableWebPage | TextDraft>(value: T, heading: ConfirmedHeading): T {
+  if ('hero' in value) {
+    return value.hero.heading === heading.before ? { ...value, hero: { ...value.hero, heading: heading.after } } : value;
+  }
+  return value.heading === heading.before ? { ...value, heading: heading.after } : value;
+}
+export function rebaseConfirmedHeading(page: EditableWebPage, heading: ConfirmedHeading) {
+  const next = syncConfirmedHeading(page, heading);
+  return next === page || validateEditablePage(JSON.stringify(next)).valid ? next : page;
+}
 function pageDraft(hero: TextDraft | undefined, drafts: ReadonlyMap<string, TextDraft>): PageDraft | null {
   if (!hero && drafts.size === 0) return null;
   return { ...(hero ? { hero } : {}), sections: Array.from(drafts, ([id, text]) => ({ id, ...text })) };
@@ -39,6 +51,20 @@ export function useEventSession(initial: EditableWebPage = eventTemplate as WebP
   const dirty = !!page && differs(hero, heroText(page));
   const pending = !!page && (heroDraft !== undefined || drafts.size > 0);
   const locked = storage?.locked;
+  const confirmedHeading = storage?.confirmedHeading;
+  const seenHeading = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!confirmedHeading || seenHeading.current === confirmedHeading.revisionId || !page) return;
+    seenHeading.current = confirmedHeading.revisionId;
+    const next = rebaseConfirmedHeading(page, confirmedHeading);
+    if (next !== page) {
+      setAccepted(validateEditablePage(JSON.stringify(next)));
+      if (heroDraft) setHeroDraft(syncConfirmedHeading(heroDraft, confirmedHeading));
+    }
+    // Keep earlier local edits undoable without undoing the separately saved heading.
+    setPast(previous => previous.map(item => rebaseConfirmedHeading(item, confirmedHeading)));
+    setFuture(previous => previous.map(item => rebaseConfirmedHeading(item, confirmedHeading)));
+  }, [confirmedHeading, heroDraft, page]);
 
   function commit(next: EditableWebPage, nextHero: TextDraft | undefined, nextDrafts: ReadonlyMap<string, TextDraft>) {
     if (locked || !page) return false;

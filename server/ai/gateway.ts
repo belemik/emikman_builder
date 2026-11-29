@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { preflightJsonKeysUnicode } from '../../src/readonly/json-preflight-keys';
+import type { EditableWebPage } from '../../src/web-page/component-page';
 import { validateWebPage, WEB_PAGE_MAX_BYTES } from '../../src/web-page/validate';
 
 export const HERO_HEADING = '/hero/heading';
@@ -32,9 +33,11 @@ interface GatewayPolicy {
 type FailureCode = 'INVALID_SCOPE' | 'INVALID_BASE' | 'REQUEST_TOO_LARGE' | 'BUDGET_EXHAUSTED'
   | 'BUSY' | 'TIMEOUT' | 'PROVIDER_ERROR' | 'INVALID_RESPONSE' | 'NO_CHANGE';
 
+type HeadingValidator = (input: unknown) => { valid: true; value: EditableWebPage } | { valid: false };
+
 type Result =
   | { kind: 'rejected'; code: FailureCode }
-  | { kind: 'proposal'; contract: '0.1'; revisionId: string; sha256: string;
+  | { kind: 'proposal'; contract: EditableWebPage['version']; revisionId: string; sha256: string;
       change: { path: typeof HERO_HEADING; before: string; after: string } };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -59,7 +62,7 @@ function positiveInteger(value: number, maximum = Number.MAX_SAFE_INTEGER): bool
 }
 
 // A gateway instance is one synthetic budget. Admit before dispatch, including failures and timeouts.
-export function createHeadingGateway(provider: HeadingProvider, policy: GatewayPolicy) {
+export function createHeadingGateway(provider: HeadingProvider, policy: GatewayPolicy, validate: HeadingValidator = validateWebPage) {
   const { model, timeoutMs, maxRequestBytes, maxRequests, maxOutputTokens, outputTokenBudget } = policy;
   if (typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(model)
       || !positiveInteger(timeoutMs, 60_000) || !positiveInteger(maxRequestBytes, WEB_PAGE_MAX_BYTES)
@@ -85,7 +88,7 @@ export function createHeadingGateway(provider: HeadingProvider, policy: GatewayP
     if (payload.length > maxRequestBytes || Buffer.byteLength(payload) > maxRequestBytes) {
       return { kind: 'rejected', code: 'REQUEST_TOO_LARGE' };
     }
-    const base = validateWebPage(payload);
+    const base = validate(payload);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(revisionId) || !base.valid
         || createHash('sha256').update(payload, 'utf8').digest('hex') !== sha256) {
       return { kind: 'rejected', code: 'INVALID_BASE' };
@@ -126,7 +129,7 @@ export function createHeadingGateway(provider: HeadingProvider, policy: GatewayP
     if (after === before) return { kind: 'rejected', code: 'NO_CHANGE' };
     // The trusted builder only accepts a scalar for the fixed path. Validate the entire candidate.
     const candidate = { ...base.value, hero: { ...base.value.hero, heading: after } };
-    if (!validateWebPage(JSON.stringify(candidate)).valid) return { kind: 'rejected', code: 'INVALID_RESPONSE' };
+    if (!validate(JSON.stringify(candidate)).valid) return { kind: 'rejected', code: 'INVALID_RESPONSE' };
     return { kind: 'proposal', contract: base.value.version, revisionId, sha256,
       change: { path: HERO_HEADING, before, after } };
   };

@@ -4,6 +4,8 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { startCTestHttp, type CWebAsset } from '../../server/projects/c-test-http';
+import { createPilotHeadingProposal, parseHeadingProposal } from '../../server/ai/pilot-heading';
+import { createHeadingApproval } from '../../server/ai/pilot-heading-approval';
 import { createBrowserAccess } from './browser-access';
 import { createDevPasswordGate, devPasswordPath } from './dev-password';
 import { CTestSessions } from '../../server/projects/c-test-sessions';
@@ -11,7 +13,7 @@ import { adoptBTestVolume, createBTestVolume } from '../../server/projects/b-tes
 
 const tmp = realpathSync(tmpdir());
 const { values, tokens } = parseArgs({
-  options: { 'unified-workspace': { type: 'boolean' }, 'project-library': { type: 'boolean' }, 'dev-password': { type: 'boolean' }, resume: { type: 'string' }, port: { type: 'string' }, 'test-drop-edit': { type: 'boolean' }, 'test-drop-site': { type: 'boolean' }, 'test-drop-shell': { type: 'boolean' } },
+  options: { 'unified-workspace': { type: 'boolean' }, 'project-library': { type: 'boolean' }, 'fake-ai': { type: 'boolean' }, 'safe-apply': { type: 'boolean' }, 'dev-password': { type: 'boolean' }, resume: { type: 'string' }, port: { type: 'string' }, 'test-drop-edit': { type: 'boolean' }, 'test-drop-site': { type: 'boolean' }, 'test-drop-shell': { type: 'boolean' } },
   tokens: true,
 });
 const namesSeen = new Set<string>();
@@ -20,13 +22,16 @@ for (const token of tokens) {
   namesSeen.add(token.name);
 }
 const path = values.resume;
+const fakeAI = values['fake-ai'] === true;
+const safeApply = values['safe-apply'] === true;
+if (safeApply && !fakeAI) throw Error('PILOT_SAFE_APPLY_REQUIRES_FAKE_AI');
 const projectLibrary = values['project-library'] === true;
 const unifiedWorkspace = values['unified-workspace'] === true;
 const drop = values['test-drop-edit'] === true;
 const port = values.port === undefined ? undefined : Number(values.port);
 if ((path !== undefined && !path)
   || (values.port !== undefined && (!/^[0-9]{4,5}$/.test(values.port) || !port || port < 1024 || port > 65535))) {
-  throw Error('Usage: start.ts [--dev-password] [--project-library] [--unified-workspace] [--resume PATH] [--port PORT] [--test-drop-edit] [--test-drop-site] [--test-drop-shell]');
+  throw Error('Usage: start.ts [--dev-password] [--fake-ai] [--safe-apply] [--project-library] [--unified-workspace] [--resume PATH] [--port PORT] [--test-drop-edit] [--test-drop-site] [--test-drop-shell]');
 }
 
 function loadVolumes(file: string): { main: string; ledger: string } {
@@ -51,9 +56,9 @@ function add(url: string, file: string, mediaType: string, limit: number) {
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) throw Error('PILOT_ASSET');
   let body = readFileSync(file);
-  if (url === '/' && (projectLibrary || unifiedWorkspace)) {
+  if (url === '/' && (fakeAI || projectLibrary || unifiedWorkspace)) {
     const original = body.toString('utf8');
-    const attributes = [projectLibrary && 'data-project-library="enabled"', unifiedWorkspace && 'data-unified-workspace="enabled"'].filter(Boolean).join(' ');
+    const attributes = [fakeAI && 'data-fake-ai="enabled"', projectLibrary && 'data-project-library="enabled"', unifiedWorkspace && 'data-unified-workspace="enabled"'].filter(Boolean).join(' ');
     const optedIn = original.replace('<html lang="ru">', '<html lang="ru" ' + attributes + '>');
     if (optedIn === original) throw Error('PILOT_OPT_IN');
     body = Buffer.from(optedIn);
@@ -97,7 +102,9 @@ function issueCredentials() {
   renameSync(next, credentials);
 }
 issueCredentials();
-const harness = await startCTestHttp({ ...volumes, sessions, webPageProfile: { assets, dropEditResponseOnce: drop, dropSiteResponseOnce: values['test-drop-site'] === true, dropShellResponseOnce: values['test-drop-shell'] === true, port, workspace: true, site: true, components: true, browserAccess } });
+const harness = await startCTestHttp({ ...volumes, sessions, webPageProfile: { assets, dropEditResponseOnce: drop, dropSiteResponseOnce: values['test-drop-site'] === true, dropShellResponseOnce: values['test-drop-shell'] === true, port, workspace: true, site: true, components: true, browserAccess,
+  ...(fakeAI ? { headingProposal: { parse: parseHeadingProposal, propose: createPilotHeadingProposal(),
+    ...(safeApply ? { approval: createHeadingApproval() } : {}), } } : {}), } });
 console.log(JSON.stringify({ url: harness.url, credentials, state, pid: process.pid }));
 process.on('SIGUSR2', () => {
   try { issueCredentials(); } catch { console.error('Could not issue a new synthetic session. Restart with --resume.'); }
