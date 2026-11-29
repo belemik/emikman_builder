@@ -1,6 +1,7 @@
 import matrix from '../../design-system/library-matrix.json';
 import { slotRules, internalComponents, allowedParents } from './composition';
 import { catalog, tokens } from './catalog.generated';
+import { fitsDsTextLength } from './text-length';
 import { MAX_BYTES, type Issue, type Result, type ScreenSchema, type ScreenDraft, type ScreenElement, type TokenName, type TokenType } from './schema';
 
 type Obj = Record<string, unknown>;
@@ -27,7 +28,7 @@ function validateProps(v: unknown, schema: Record<string, Prop>, path: string, e
   for (const [k, p] of Object.entries(schema)) {
     if (!own(v, k)) continue;
     const x = v[k];
-    if (p.type === 'enum' ? typeof x !== 'string' || !p.values!.includes(x) : p.type === 'boolean' ? typeof x !== 'boolean' : typeof x !== 'string' || x.length > 2000) errors.push(issue('PROP_VALUE', path + '/' + k, 'Value is outside the reviewed seed schema.'));
+    if (p.type === 'enum' ? typeof x !== 'string' || !p.values!.includes(x) : p.type === 'boolean' ? typeof x !== 'boolean' : typeof x !== 'string' || !fitsDsTextLength(x)) errors.push(issue('PROP_VALUE', path + '/' + k, 'Value is outside the reviewed seed schema.'));
   }
 }
 export function validateComponent(input: unknown, depth = 0): Result<ScreenElement> {
@@ -43,7 +44,7 @@ export function validateComponent(input: unknown, depth = 0): Result<ScreenEleme
     if (own(input, 'interactionState') && input.component === 'select' && fields(input.interactionState, ['selectedValue'], '/interactionState', errors)) {
       const value = input.interactionState.selectedValue;
       const options = isObject(input.editorProps) && typeof input.editorProps.optionsText === 'string' ? input.editorProps.optionsText.split('\n').filter(x => x.trim()) : [];
-      if (value !== null && (typeof value !== 'string' || value.length > 2000 || !options.includes(value))) errors.push(issue('SELECT_VALUE', '/interactionState/selectedValue', 'Выбранное значение отсутствует в optionsText. Сначала сбросьте выбор в инспекторе.'));
+      if (value !== null && (typeof value !== 'string' || !fitsDsTextLength(value) || !options.includes(value))) errors.push(issue('SELECT_VALUE', '/interactionState/selectedValue', 'Выбранное значение отсутствует в optionsText. Сначала сбросьте выбор в инспекторе.'));
     }
     const rows = own(matrix, input.component) ? (matrix as Record<string, { props: Record<string, unknown> }[]>)[input.component] : undefined;
     // Existing Select metadata compatibility remains; strict capability validation uses the narrower matrix.
