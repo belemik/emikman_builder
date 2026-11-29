@@ -54,29 +54,68 @@ const labels: Record<Status, string> = {
   'receipt-expired': 'Срок проверки receipt истёк. Исход операции не подтверждён. Актуальную версию можно открыть из «Моих документов».',
 };
 
-function DevPasswordForm({ action, disabled, busy, error, onSubmit, onChange }: {
+type AccessFeedback = { message: string; invalidPassword?: true };
+const accessErrors: Readonly<Partial<Record<string, AccessFeedback>>> = {
+  C_PASSWORD_DENIED: { message: 'Пароль не подошёл. Введите его ещё раз.', invalidPassword: true },
+  C_PASSWORD_LIMIT: { message: 'Слишком много попыток. Повторите через минуту.' },
+  C_PASSWORD_SETUP: { message: 'Локальный пароль ещё не настроен.' },
+  C_PASSWORD_DISABLED: { message: 'Вход по паролю на этом стенде недоступен.' },
+  C_AUTH_NETWORK: { message: 'Не удалось связаться с сервером. Проверьте соединение и повторите попытку.' },
+  C_AUTH_UNAVAILABLE: { message: 'Не удалось проверить вход. Повторите попытку.' },
+  C_REAUTH_PIN: { message: 'Сессию для этой ревизии подтвердить не удалось.' },
+  C_REAUTH_WORKSPACE: { message: 'Сессию для этого Workspace подтвердить не удалось.' },
+};
+
+function accessFeedback(code: string): AccessFeedback | undefined {
+  return Object.hasOwn(accessErrors, code) ? accessErrors[code] : undefined;
+}
+
+function accessErrorCode(error: unknown): string {
+  const code = error instanceof Error ? error.message : '';
+  return accessFeedback(code) ? code : 'C_AUTH_UNAVAILABLE';
+}
+
+function DevPasswordForm({ action, disabled, busy, error: errorCode, onSubmit, onChange }: {
   action: string; disabled: boolean; busy: boolean; error: string;
   onSubmit: (password: string) => Promise<void>; onChange: () => void;
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
+  const restoreFocus = useRef(false);
   const [revealed, setRevealed] = useState(false);
   const [invalidFormat, setInvalidFormat] = useState(false);
-  const feedback = invalidFormat ? 'Введите пароль длиной от 12 до 256 байт.' : error;
+  const error = accessFeedback(errorCode);
+  const feedback = invalidFormat
+    ? 'Вставьте пароль целиком или проверьте, что ввели его полностью. Допустимый размер — 12–256 байт UTF-8.'
+    : error?.message;
   const disabledControls = disabled || busy;
+
+  useLayoutEffect(() => {
+    if (busy) return;
+    const shouldRestore = restoreFocus.current;
+    restoreFocus.current = false;
+    if (shouldRestore && error && !disabled && document.activeElement === document.body) {
+      input.current?.focus();
+    }
+  }, [busy, disabled, error]);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (disabledControls || !input.current) return;
     const password = input.current.value;
-    const bytes = new TextEncoder().encode(password);
-    const valid = bytes.length >= 12 && bytes.length <= 256;
-    bytes.fill(0);
+    // A UTF-8 encoding cannot use fewer bytes than the input has UTF-16 units.
+    // Validate the whole value without truncating a paste or encoding unbounded input.
+    const bytes = password.length <= 256 ? new TextEncoder().encode(password) : null;
+    const valid = bytes !== null && bytes.length >= 12 && bytes.length <= 256;
+    bytes?.fill(0);
     if (!valid) {
       setInvalidFormat(true);
       input.current.focus();
       return;
     }
+    const active = document.activeElement;
+    restoreFocus.current = active === document.body || event.currentTarget.contains(active);
+    setInvalidFormat(false);
     input.current.value = '';
     setRevealed(false);
     void onSubmit(password);
@@ -86,25 +125,16 @@ function DevPasswordForm({ action, disabled, busy, error, onSubmit, onChange }: 
     <label htmlFor={id}>Пароль</label>
     <div className="live-password-row">
       <input ref={input} id={id} type={revealed ? 'text' : 'password'} autoComplete="off"
-        autoCapitalize="none" spellCheck={false} maxLength={256} required disabled={disabledControls}
-        aria-invalid={invalidFormat || undefined} aria-describedby={feedback ? id + '-feedback' : undefined}
+        autoCapitalize="none" spellCheck={false} required disabled={disabledControls}
+        aria-invalid={invalidFormat || error?.invalidPassword} aria-describedby={feedback ? id + '-feedback' : undefined}
         onChange={() => { setInvalidFormat(false); onChange(); }} />
       <button className="z-button" type="button" aria-controls={id} disabled={disabledControls}
         onClick={() => setRevealed(value => !value)}>{revealed ? 'Скрыть пароль' : 'Показать пароль'}</button>
     </div>
-    {feedback && <p id={id + '-feedback'} role="alert">{feedback}</p>}
+    <p id={id + '-feedback'} role="alert">{feedback}</p>
     {busy && <p role="status">Проверяем пароль…</p>}
     <button className="z-button z-primary" type="submit" disabled={disabledControls}>{action}</button>
   </form>;
-}
-
-function accessError(error: unknown): string {
-  const code = error instanceof Error ? error.message : '';
-  if (code === 'C_PASSWORD_LIMIT') return 'Слишком много попыток. Повторите через минуту.';
-  if (code === 'C_PASSWORD_SETUP') return 'Локальный пароль ещё не настроен.';
-  if (code === 'C_PASSWORD_DISABLED') return 'Вход по паролю на этом стенде недоступен.';
-  if (code === 'C_CLAIM') return 'Не удалось войти с этим паролем.';
-  return 'Не удалось проверить вход. Повторите попытку.';
 }
 
 type ProjectEdit = { title: string; documentId: string; hero: { heading: string; body: string }; sections?: readonly TextSection[] };
@@ -326,7 +356,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       setSession(candidate);
       setNeedsReauth(false);
       void refreshDocuments(candidate.handle);
-    } catch (error) { setLoginError(accessError(error)); }
+    } catch (error) { setLoginError(accessErrorCode(error)); }
     finally { setLoggingIn(false); }
   }
 
@@ -352,8 +382,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       if (!confirmed) void refreshDocuments(candidate.handle);
     } catch (error) {
       if (candidate) await logoutSession(candidate.handle).catch(() => { /* Unused lease expires on the server. */ });
-      setReauthError(candidate ? confirmed ? 'Сессию для этой ревизии подтвердить не удалось.'
-        : 'Сессию для этого Workspace подтвердить не удалось.' : accessError(error));
+      setReauthError(candidate ? confirmed ? 'C_REAUTH_PIN' : 'C_REAUTH_WORKSPACE' : accessErrorCode(error));
       setReauth('denied');
     }
   }

@@ -350,7 +350,7 @@ test('the password-only form supports reveal, Enter and accessible validation in
     page.on('request', request => { if (request.url().endsWith('/session/dev-password')) attempts++; });
     await page.goto(h.info.url);
     const field = page.getByLabel('Пароль', { exact: true });
-    const feedback = page.getByRole('alert').filter({ hasText: 'Введите пароль длиной' });
+    const feedback = page.getByRole('alert').filter({ hasText: 'Вставьте пароль целиком' });
     await expect(page.getByRole('button', { name: 'Войти', exact: true })).toBeVisible();
     await expect(page.getByText(/одноразовый код/i)).toHaveCount(0);
     async function rejectInvalid(expectedAttempts: number) {
@@ -359,7 +359,7 @@ test('the password-only form supports reveal, Enter and accessible validation in
       await expect(feedback).toBeVisible();
       await expect(field).toBeFocused();
       await expect(field).toHaveAttribute('aria-invalid', 'true');
-      await expect(field).toHaveAccessibleDescription(/Введите пароль длиной/);
+      await expect(field).toHaveAccessibleDescription(/Вставьте пароль целиком.*12–256 байт UTF-8/);
       expect(attempts).toBe(expectedAttempts);
     }
     await rejectInvalid(0);
@@ -395,21 +395,143 @@ test('the password-only form supports reveal, Enter and accessible validation in
   } finally { await cleanup(children); }
 });
 
-test('the password form reports wrong credentials and temporary rate limiting', async ({ page }) => {
+test('the password form reports wrong credentials and temporary rate limiting', async ({ page }, info) => {
   const children: Instance[] = [];
   try {
     const h = await start(children);
     await page.goto(h.info.url);
     const field = page.getByLabel('Пароль', { exact: true });
+    const alert = page.locator('.live-access [role=alert]');
+    await enterSecret(field, 'synthetic-wrong-test-passphrase');
+    await field.press('Enter');
+    await expect(alert).toHaveText(/парол/i);
+    await evidence(page, info, 'login-wrong-password');
+    await expect(field).toBeFocused();
     for (let attempt = 0; attempt < 5; attempt++) {
-      await submitPassword(page, 'Войти', 'synthetic-wrong-test-passphrase');
-      await expect(field).toHaveAccessibleDescription('Не удалось войти с этим паролем.');
+      if (attempt > 0) await submitPassword(page, 'Войти', 'synthetic-wrong-test-passphrase');
+      await expect(alert).toHaveText('Пароль не подошёл. Введите его ещё раз.');
+      await expect(field).toHaveAccessibleDescription('Пароль не подошёл. Введите его ещё раз.');
+      await expect(field).toHaveAttribute('aria-invalid', 'true');
+      await expect(field).toBeFocused();
+      await expect(field).toHaveValue('');
+      await expect(field).toHaveAttribute('type', 'password');
     }
     await submitPassword(page, 'Войти');
     await expect(field).toHaveAccessibleDescription('Слишком много попыток. Повторите через минуту.');
+    await expect(field).not.toHaveAttribute('aria-invalid');
+    await expect(field).toBeFocused();
     await expect(page.getByRole('region', { name: 'Мои документы' })).toHaveCount(0);
   } finally { await cleanup(children); }
 });
+
+test('password transport failure informs the user without marking the password invalid or stealing focus', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const h = await start(children);
+    await page.goto(h.info.url);
+    const field = page.getByLabel('Пароль', { exact: true });
+    const theme = page.getByLabel('Тема оболочки');
+    let complete = () => {};
+    const pending = new Promise<void>(resolve => { complete = resolve; });
+    await page.route('**/session/dev-password', async route => {
+      await pending;
+      await route.abort('internetdisconnected');
+    }, { times: 1 });
+    try {
+      await enterSecret(field, fixturePassword);
+      await field.press('Enter');
+      await expect(page.getByRole('button', { name: 'Войти', exact: true })).toBeDisabled();
+      await theme.focus();
+    } finally { complete(); }
+    await expect(field).toHaveAccessibleDescription('Не удалось связаться с сервером. Проверьте соединение и повторите попытку.');
+    await expect(field).not.toHaveAttribute('aria-invalid');
+    await expect(field).toHaveValue('');
+    await expect(theme).toBeFocused();
+
+    await page.route('**/session/dev-password', route => route.abort('internetdisconnected'), { times: 1 });
+    await enterSecret(field, fixturePassword);
+    await field.press('Enter');
+    await expect(field).toHaveAccessibleDescription(/Не удалось связаться с сервером/);
+    await expect(field).toBeFocused();
+
+    await submitPassword(page, 'Войти');
+    await expect(page.getByRole('region', { name: 'Мои документы' })).toBeVisible();
+  } finally { await cleanup(children); }
+});
+
+test('password input and paste use the 12–256 UTF-8 byte limits without truncating input', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const h = await start(children);
+    let requests = 0;
+    page.on('request', req => { if (req.url().endsWith('/session/dev-password')) requests++; });
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: h.info.url });
+    await page.goto(h.info.url);
+    const field = page.getByLabel('Пароль', { exact: true });
+    async function paste(value: string) {
+      await page.evaluate(value => navigator.clipboard.writeText(value), value);
+      await field.focus();
+      await page.keyboard.press('ControlOrMeta+a');
+      await page.keyboard.press('ControlOrMeta+v');
+      await expect(field).toHaveValue(value);
+    }
+    const lengthHint = /Вставьте пароль целиком.*12–256 байт UTF-8/;
+    await field.pressSequentially('a'.repeat(11));
+    await field.press('Enter');
+    await expect(field).toHaveAccessibleDescription(lengthHint);
+    await expect(field).toHaveValue('a'.repeat(11));
+    expect(requests).toBe(0);
+
+    for (const [i, value] of ['a'.repeat(12), 'ё'.repeat(6), '😀'.repeat(64)].entries()) {
+      await paste(value);
+      const response = page.waitForResponse(res => res.url().endsWith('/session/dev-password'));
+      await field.press('Enter');
+      expect((await response).status()).toBe(401);
+      await expect(field).toHaveAccessibleDescription(/Пароль не подошёл/);
+      expect(requests).toBe(i + 1);
+    }
+    for (const value of ['a'.repeat(257), '😀'.repeat(64) + 'я']) {
+      await paste(value);
+      await field.press('Enter');
+      await expect(field).toHaveAccessibleDescription(lengthHint);
+      await expect(field).toHaveValue(value);
+      expect(requests).toBe(3);
+    }
+  } finally { await cleanup(children); }
+});
+
+for (const width of [320, 390, 768, 1440]) {
+  test('login error retains visible keyboard focus across themes at ' + width + ' px', async ({ page }, info) => {
+    const children: Instance[] = [];
+    try {
+      const h = await start(children);
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(h.info.url);
+      const field = page.getByLabel('Пароль', { exact: true });
+      const theme = page.getByLabel('Тема оболочки');
+      const shell = page.locator('.zs-platform');
+      const modes = [{ mode: 'light', scheme: 'light' }, { mode: 'dark', scheme: 'dark' },
+        { mode: 'system', scheme: 'light' }, { mode: 'system', scheme: 'dark' }] as const;
+      for (const { mode, scheme } of modes) {
+        await page.emulateMedia({ colorScheme: scheme });
+        await theme.selectOption(mode);
+        await expect(shell).toHaveAttribute('data-zarya-scheme', scheme);
+        await enterSecret(field, 'synthetic-wrong-test-passphrase');
+        await field.press('Enter');
+        await expect(field).toHaveAccessibleDescription(/Пароль не подошёл/);
+        await expect(field).toBeFocused();
+        await expect(field).toHaveCSS('outline-style', 'solid');
+        expect(await field.evaluate(input => getComputedStyle(input).borderColor !== getComputedStyle(input).outlineColor)).toBe(true);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+        if (mode !== 'system' && (width === 320 || width === 1440)) await evidence(page, info, 'login-' + mode);
+        await page.keyboard.press('Tab');
+        await expect(page.getByRole('button', { name: 'Показать пароль' })).toBeFocused();
+        await page.keyboard.press('Shift+Tab');
+        await expect(field).toBeFocused();
+      }
+    } finally { await cleanup(children); }
+  });
+}
 
 test('browser reauthenticates the owner after restart, then recovers the original receipt', async ({ page }) => {
   const children: Instance[] = [];
@@ -491,8 +613,14 @@ test('expired editor session resumes without losing applied work or newer Inspec
     const title = page.getByLabel(/^Заголовок/), body = page.getByLabel(/^Основной текст/);
     await body.fill('Невнесённый текст после окончания сессии');
     await page.getByText('Повторная авторизация', { exact: true }).click();
+    const password = page.getByLabel('Пароль', { exact: true });
+    await submitPassword(page, 'Обновить сессию', 'synthetic-wrong-test-passphrase');
+    await expect(password).toHaveAccessibleDescription(/Пароль не подошёл/);
+    await expect(password).toHaveAttribute('aria-invalid', 'true');
+    await expect(password).toBeFocused();
     await reauthorize(page, pilot.instance, 'foreignCode');
     await expect(page.getByText('Сессию для этой ревизии подтвердить не удалось.')).toBeVisible();
+    await expect(password).not.toHaveAttribute('aria-invalid');
     await reauthorize(page, pilot.instance, 'ownerCode');
     await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
     await expect(title).toHaveValue('Применено до истечения');
@@ -1150,7 +1278,7 @@ test('persistent DEV password signs in two tabs, revokes only one and reopens af
     const first = await start(children, [], fixtureHome);
     await page.goto(first.info.url);
     await submitPassword(page, 'Войти', 'synthetic-wrong-test-passphrase');
-    await expect(page.getByRole('alert')).toContainText('Не удалось войти с этим паролем');
+    await expect(page.getByRole('alert')).toContainText('Пароль не подошёл. Введите его ещё раз.');
     await submitPassword(page, 'Войти');
     await create(page);
     await edit(page, 'Подтверждено через DEV-пароль');

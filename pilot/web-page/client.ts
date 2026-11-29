@@ -38,13 +38,16 @@ export async function loginWithPassword(password: string): Promise<BrowserSessio
   const response = await fetch(WEB_PAGE_WORKSPACE_HTTP_PATH + '/session/dev-password', {
     method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: password,
     credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(6000),
-  });
+  }).catch(() => { throw Error('C_AUTH_NETWORK'); });
   const result = record(await response.json());
   if (!response.ok) {
     if (response.status === 429 && result?.error === 'C_PASSWORD_LIMIT') throw Error('C_PASSWORD_LIMIT');
     if (response.status === 503 && result?.error === 'C_PASSWORD_SETUP') throw Error('C_PASSWORD_SETUP');
     if (response.status === 405 && result?.error === 'C_METHOD') throw Error('C_PASSWORD_DISABLED');
-    throw Error(response.status === 401 ? 'C_CLAIM' : 'C_AUTH_UNAVAILABLE');
+    if (response.status === 401 && result?.scope === WEB_PAGE_WORKSPACE_HTTP_SCOPE && result.error === 'C_SESSION') {
+      throw Error('C_PASSWORD_DENIED');
+    }
+    throw Error('C_AUTH_UNAVAILABLE');
   }
   if (result?.scope !== WEB_PAGE_WORKSPACE_HTTP_SCOPE || typeof result.handle !== 'string'
     || !/^zb_[0-9a-f]{32}$/.test(result.handle) || !hex(result.accountTag)) throw Error('C_CLAIM_RESPONSE');
