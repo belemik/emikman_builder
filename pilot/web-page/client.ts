@@ -64,10 +64,11 @@ export function sameContext(a: PinnedContext, b: PinnedContext): boolean {
   return a.contract === b.contract && a.validator === b.validator && a.renderer === b.renderer && a.assetCatalog === b.assetCatalog;
 }
 
-export async function dispatch(token: string, command: Command, status = false): Promise<Record<string, unknown>> {
+export async function dispatch(token: string, command: Command, status = false, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const mode = status ? 'status' : 'commands';
   const response = await fetch(WEB_PAGE_WORKSPACE_HTTP_PATH + '/' + mode + '/' + command.op, {
-    method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(6000),
+    method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000),
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
       'x-test-decoder-profile': webDecoder(command.op) ?? PROJECT_INGEST_TEST_PROFILE.id },
     body: command.bytes,

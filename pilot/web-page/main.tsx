@@ -1,6 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { WebPageEditor, useEventSession, type SharedPageChrome } from '../../src/web-page/WebPageEditor';
+import { Library, type LibraryReceipt, type StudioActivity, type StudioTarget } from './Library';
+import { ProjectLibrary, type LibraryPreferences, type ProjectLibrarySource } from './ProjectLibrary';
 import { defaultShell, ShellInspector, SiteShellPart } from './SiteShell';
 import { parseSiteShell, SHELL_WRITE, type SiteShell } from '../../src/projects/site-shell.dto';
 import { SiteStudio, type SiteEdits, type SiteView } from './SiteStudio';
@@ -22,14 +24,32 @@ import '../../src/workspace/workspace.css';
 import '../../src/studio/studio.css';
 import '../../src/web-page/web-page.css';
 import './pilot.css';
+import './library.css';
 import {
   addPage, confirmSave, confirmShellSave, confirmSiteSave, createProject, dispatch, listDocuments, loginWithPassword, logoutSession, readSite, saveSite,
   openPage, parseLocator, readPage, sameContext, savePage, saveShell,
   type BrowserSession, type Command, type Confirmed, type Locator,
 } from './client';
 
-type DocumentList = { kind: 'idle' | 'loading' | 'error' } |
-  { kind: 'ready'; documents: readonly WebPageDocumentSummary[]; truncated: boolean };
+type DocumentList = ProjectLibrarySource;
+type LibraryDestination = { kind: 'open'; doc: WebPageDocumentSummary } | { kind: 'create'; payload: string };
+const unifiedEnabled = document.documentElement.dataset.unifiedWorkspace === 'enabled';
+const libraryEnabled = !unifiedEnabled && document.documentElement.dataset.projectLibrary === 'enabled';
+type ManagedStudio = {
+  target:StudioTarget;
+  visible:boolean;
+  projectName:string;
+  session:BrowserSession;
+  list:DocumentList;
+  updateSession:(session:BrowserSession)=>void;
+  receiptDrafts:readonly ReceiptDraft[];
+  saveReceiptDraft:(draft:ReceiptDraft)=>void;
+  resolveExpiredCreate:()=>void;
+  back:()=>void;
+  close:()=>void;
+  report:(id:string,activity:StudioActivity)=>void;
+  acknowledge:(receipt:LibraryReceipt)=>void;
+};
 type OpenDocument = {
   confirmed: Confirmed;
   initial: EditableWebPage;
@@ -197,15 +217,22 @@ function StudioEditor({ active, document, projectLabel, onBack, controls, shared
     initialSelection={selection} onSelectionChange={setSelection} /> : null;
 }
 
-function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
-  const [session, setSession] = useState<BrowserSession | null>(null);
+function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:ManagedStudio }) {
+  const [ownSession, setOwnSession] = useState<BrowserSession | null>(null);
+  const session = managed?.session ?? ownSession;
   const token = session?.handle ?? '';
+  const setSession = managed?.updateSession ?? setOwnSession;
   const [loggingIn, setLoggingIn] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState(false);
   const [status, setStatus] = useState<Status>('idle');
-  const [documentList, setDocumentList] = useState<DocumentList>({ kind: 'idle' });
+  const [documentList, setDocumentList] = useState<DocumentList>(()=>managed?.list??{ kind: 'idle' });
+  const [libraryReceipt, setLibraryReceipt]=useState<LibraryReceipt>();
+  const referenceId=useId();
+  const [workspaceOpen, setWorkspaceOpen] = useState(true);
+  const [libraryPreferences, setLibraryPreferences] = useState<LibraryPreferences>({ query:'', view:'grid' });
+  const [destination, setDestination] = useState<LibraryDestination | null>(null);
   const [locatorText, setLocatorText] = useState('');
   const [opened, setOpened] = useState<ReadonlyMap<string, OpenDocument>>(() => new Map());
   const [activeId, setActiveId] = useState<string>();
@@ -268,14 +295,16 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     observer.observe(strip);
     observer.observe(current);
     return () => observer.disconnect();
-  }, [activeId]);
+  }, [activeId, managed?.visible]);
   const [pending, setPending] = useState<Command | null>(null);
   const [lastWrite, setLastWrite] = useState<Command['op']>();
   const [recovered, setRecovered] = useState(false);
   const [reauth, setReauth] = useState<'idle' | 'checking' | 'accepted' | 'denied'>('idle');
   const [reauthError, setReauthError] = useState('');
-  const [needsReauth, setNeedsReauth] = useState(false);
-  const [receiptDrafts, setReceiptDrafts] = useState<readonly ReceiptDraft[]>([]);
+  const [expiredToken, setExpiredToken] = useState<string>();
+  const needsReauth = expiredToken === token;
+  const [localReceiptDrafts, setReceiptDrafts] = useState<readonly ReceiptDraft[]>([]);
+  const receiptDrafts = managed?.receiptDrafts ?? localReceiptDrafts;
   const writing = useRef(false);
   const listRequest = useRef(0);
 
@@ -289,7 +318,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   const siteVisible = siteView !== 'editor';
   const shouldReadSite = siteVisible || projectRevision?.integrity.byteDomain === SITE_PROJECT_PROFILE;
   useEffect(() => {
-    if (!projectRevision || !token || !shouldReadSite || siteRead?.revisionId === projectRevision.id) return;
+    if (managed?.visible === false || !projectRevision || !token || !shouldReadSite || siteRead?.revisionId === projectRevision.id) return;
     let current = true;
     const revisionId = projectRevision.id;
     void readSite(token, projectRevision).then(({ site, shell }) => {
@@ -298,7 +327,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       if (current) setSiteRead({ revisionId, kind: 'error', snapshot: null, shell: null });
     });
     return () => { current = false; };
-  }, [projectRevision, token, siteRead, shouldReadSite]);
+  }, [projectRevision, token, siteRead, shouldReadSite, managed?.visible]);
 
   // Advance only the list for the snapshot that this tab wrote. A listing
   // refreshed from another revision is never relabelled with our receipt.
@@ -317,6 +346,10 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     setProjectRevision(revision);
   }
 
+  useEffect(() => {
+    setStatus(previous => previous === 'auth-required' ? 'idle' : previous);
+  }, [token]);
+
   async function authorize(password: string) {
     if (loggingIn) return;
     setLoggingIn(true);
@@ -324,7 +357,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     try {
       const candidate = await loginWithPassword(password);
       setSession(candidate);
-      setNeedsReauth(false);
+      setExpiredToken(undefined);
       void refreshDocuments(candidate.handle);
     } catch (error) { setLoginError(accessError(error)); }
     finally { setLoggingIn(false); }
@@ -345,7 +378,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       }
       await logoutSession(token);
       setSession(candidate);
-      setNeedsReauth(false);
+      setExpiredToken(undefined);
       setStatus(previous => previous === 'auth-required' ? confirmed ? 'opened' : 'idle' : previous);
       setSiteRead(previous => previous?.kind === 'error' ? undefined : previous);
       setReauth('accepted');
@@ -373,6 +406,13 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     setReauth('idle');
   }
 
+  function acknowledge(revision:Confirmed['revision'], firstDocument?:string) {
+    if (!unifiedEnabled) return;
+    const receipt={revision,firstDocument,date:Date.now()};
+    if (managed) managed.acknowledge(receipt);
+    else setLibraryReceipt(receipt);
+  }
+
   async function write(command: Command, reconcile = false) {
     if (writing.current || needsReauth || reauth === 'checking' || status === 'receipt-expired') return;
     writing.current = true;
@@ -387,7 +427,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     try {
       const response = await dispatch(token, command, reconcile);
       if (response.kind === 'session-expired') {
-        setNeedsReauth(true);
+        setExpiredToken(token);
         if (response.notAdmitted) {
           setPending(null);
           setSubmittedSiteDraft(null);
@@ -422,6 +462,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         setShellConfirmed(false);
         setSubmittedShellDraft(null);
         advanceProject(result.revision);
+        acknowledge(result.revision);
         setPending(null); setStatus('saved'); setRecovered(reconcile);
         return;
       }
@@ -436,6 +477,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         setSiteDraft(current => current === sentDraft ? null : current);
         setSubmittedSiteDraft(null);
         advanceProject(result.revision);
+        acknowledge(result.revision);
         setPending(null); setStatus('saved'); setRecovered(reconcile);
         return;
       }
@@ -445,6 +487,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         && !(command.op === SAVE_COMPONENT_PAGE && previous.context.contract === '0.1' && result.context.contract === '0.2')) {
         throw Error('C_WEB_CONTEXT_CHANGED');
       }
+      acknowledge(result.revision, command.op===CREATE_WEB_PAGE_PROJECT?result.documentId:undefined);
       if (command.op === CREATE_WEB_PAGE_PROJECT) {
         void refreshDocuments(token);
       } else {
@@ -470,27 +513,27 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     }
   }
 
-  async function refreshDocuments(currentToken: string) {
+  async function refreshDocuments(currentToken: string, background = false) {
     const request = ++listRequest.current;
-    setDocumentList({ kind: 'loading' });
+    if (!background) setDocumentList({ kind: 'loading' });
     try {
       const list = await listDocuments(currentToken);
       if (request === listRequest.current) setDocumentList({ kind: 'ready', ...list });
     } catch (error) {
       if (request !== listRequest.current) return;
       setDocumentList({ kind: 'error' });
-      if (error instanceof Error && error.message === 'C_WEB_SESSION') setNeedsReauth(true);
+      if (error instanceof Error && error.message === 'C_WEB_SESSION') setExpiredToken(currentToken);
     }
   }
 
-  async function reopen(locator: Locator, listing?: WebPageDocumentSummary, view: SiteView = 'editor') {
-    const previous = status;
+  async function reopen(locator: Locator, listing?: WebPageDocumentSummary, view: SiteView = 'editor', startingProject = false) {
+    const previous = startingProject ? 'idle' : status;
     setStatus('busy');
     setRecovered(false);
     try {
       const response = await dispatch(token, readPage(locator));
       if (response.kind === 'session-expired') {
-        setNeedsReauth(true);
+        setExpiredToken(token);
         setStatus('auth-required');
         return;
       }
@@ -499,10 +542,12 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         throw Error('C_WEB_LIST_REVISION');
       }
       showDocument(result.confirmed, result.page);
-      if (!projectRevision) {
+      if (startingProject || !projectRevision) {
         setProjectRevision(result.confirmed.revision);
         setSiteView(view);
       }
+      setWorkspaceOpen(false);
+      managed?.resolveExpiredCreate();
       setStatus(previous === 'conflict' || previous === 'write-rejected' || previous === 'receipt-expired' && projectRevision ? previous : 'opened');
     } catch {
       setStatus(previous === 'conflict' || previous === 'write-rejected' || previous === 'receipt-expired' ? previous : 'denied');
@@ -542,29 +587,63 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
           return { ...edit, revisionId: doc.confirmed.revisionId, applied: doc.accepted, draft: doc.draft };
         }),
       };
-      setReceiptDrafts(previous => [...previous, recovery]);
+      if (managed) managed.saveReceiptDraft(recovery);
+      else setReceiptDrafts(previous => [...previous, recovery]);
     }
     leaveWorkspace();
   }
 
+  const hasLocalWork = Boolean(pending || hasDrafts || siteDraft || shellDraft);
+  const libraryBlocked = status === 'busy' || reauth === 'checking' || signingOut;
+
   function back() {
-    if (status === 'busy' || reauth === 'checking') return;
-    if (status === 'receipt-expired') { recoverWorkspace(); return; }
-    if (pending || hasDrafts || siteDraft || shellDraft) {
+    if (libraryBlocked) return;
+    if (status === 'receipt-expired' && !managed && !libraryEnabled) { recoverWorkspace(); return; }
+    if (managed) { managed.back(); return; }
+    if (libraryEnabled) {
+      setWorkspaceOpen(true);
+      void refreshDocuments(token);
+      return;
+    }
+    requestWorkspaceTransition();
+  }
+
+  function resumeStudio() {
+    setWorkspaceOpen(false);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('.live-studio-host .ze-identity h1, .live-studio-host .live-site h1')?.focus());
+  }
+
+  function requestWorkspaceTransition(target: LibraryDestination | null = null) {
+    if (libraryBlocked) return;
+    if (hasLocalWork) {
+      setDestination(target);
       setLeaving('workspace');
       return;
     }
-    leaveWorkspace();
+    leaveWorkspace(target);
   }
 
-  function leaveWorkspace() {
-    setLeaving(null);
+  function createFromLibrary(heading: string) {
+    if (locked || status === 'receipt-expired') return false;
+    const result = validateEditablePage(JSON.stringify({ ...eventPage, hero:{ ...eventPage.hero, heading } }));
+    if (!result.valid || result.value.version !== '0.1') return false;
+    const payload=JSON.stringify(result.value);
+    if (unifiedEnabled && !managed) void write(createProject(payload));
+    else requestWorkspaceTransition({ kind:'create', payload });
+    return true;
+  }
+
+  function leaveWorkspace(target: LibraryDestination | null = destination) {
+    if (managed) { managed.close(); return; }
+    setLeaving(null); setDestination(null); setWorkspaceOpen(true);
     if (confirmed) setLocatorText(JSON.stringify({ revision: confirmed.revision, documentId: confirmed.documentId }));
     setPending(null); setLastWrite(undefined); setOpened(new Map()); setActiveId(undefined); setProjectRevision(undefined);
     setSiteView('editor'); setSiteDraft(null); setSubmittedSiteDraft(null); setSiteRead(undefined);
     setShellDraft(null); setSubmittedShellDraft(null); setShellConfirmed(false); setEditorPreviewTarget(undefined);
     setRecovered(false); setReauth('idle'); setStatus('idle');
-    void refreshDocuments(token);
+    if (target?.kind === 'open') void reopen(target.doc, target.doc, 'editor', true);
+    else if (target?.kind === 'create') void write(createProject(target.payload));
+    else void refreshDocuments(token);
   }
 
   async function signOut() {
@@ -580,15 +659,20 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     }
   }
 
-  const logout = <button className="z-button" type="button"
+  const logout = managed ? <button className="z-button" type="button" disabled={libraryBlocked}
+    onClick={()=>requestWorkspaceTransition()}>Закрыть Studio проекта</button> : <button className="z-button" type="button"
     disabled={signingOut || status === 'busy' || reauth === 'checking'} onClick={() => {
       setLogoutError(false);
       setLeaving('logout');
     }}>Выйти из сессии</button>;
   const leavingWorkspace = leaving === 'workspace';
-  const leaveDialog = <Modal title={leavingWorkspace ? 'Выйти в Мои документы?' : 'Выйти из сессии?'}
-    open={leaving !== null} onClose={() => { if (!signingOut) setLeaving(null); }}
-    dismissLabel="Вернуться к редактированию" returnFocusSelector=".live-site h1, .ze-identity h1, .zs-live-workspace h1">
+  const leaveTitle = (libraryEnabled || managed) && leavingWorkspace
+    ? destination?.kind === 'open' ? 'Переключить проект?' : destination?.kind === 'create' ? 'Закрыть проект и создать новый?' : 'Закрыть проект в Studio?'
+    : leavingWorkspace ? 'Выйти в Мои документы?' : 'Выйти из сессии?';
+  const leaveDialog = <Modal title={leaveTitle}
+    open={leaving !== null} onClose={() => { if (!signingOut) { setLeaving(null); setDestination(null); } }}
+    dismissLabel={libraryEnabled && workspaceOpen ? 'Остаться в Workspace' : 'Вернуться к редактированию'}
+    returnFocusSelector=".live-library-main h1, .live-site h1, .ze-identity h1, .zs-live-workspace h1">
     <div className="z-modal-body live-leave">
       {!leavingWorkspace && <ExpiredReceiptDrafts drafts={receiptDrafts} />}
       {pending && <p>Исход сохранения останется неизвестным. После выхода сверить этот receipt из вкладки будет невозможно.</p>}
@@ -603,7 +687,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       {(siteDraft || shellDraft || hasDrafts) && <CopyProjectEdits edits={edits} structure={siteDraft} shell={shellDraft} />}
       {logoutError && <p role="alert">Не удалось подтвердить выход. Повторите попытку.</p>}
       <button type="button" className="z-button" disabled={signingOut}
-        onClick={leavingWorkspace ? leaveWorkspace : () => { void signOut(); }}>
+        onClick={leavingWorkspace ? () => leaveWorkspace() : () => { void signOut(); }}>
         {hasDrafts || siteDraft || shellDraft ? 'Выйти и удалить черновики' : pending ? 'Выйти без проверки receipt' : 'Подтвердить выход'}
       </button>
     </div>
@@ -637,7 +721,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       : edited ? 'Изменено · предыдущая ревизия подтверждена по receipt' : 'Сохранено · результат восстановлен по receipt';
   }
   const message = hideStatus ? null : <p className="live-status" data-state={display} role="status" data-testid="storage-status">{statusText}</p>;
-  const reauthorization = <details>
+  const reauthorization = managed?.visible !== false && (!managed || Boolean(confirmed) || needsReauth) && <details>
     <summary>Повторная авторизация</summary>
     <DevPasswordForm action="Обновить сессию" busy={reauth === 'checking'}
       disabled={status === 'busy' || signingOut} error={reauth === 'denied' ? reauthError : ''}
@@ -650,10 +734,56 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   const locked = signingOut || status === 'busy' || Boolean(pending) || needsReauth || reauth === 'checking';
   const reconciliation = pending && status === 'unknown'
     ? <button type="button" className="z-button" disabled={reauth === 'checking' || needsReauth} onClick={() => void write(pending, true)}>Проверить receipt</button> : null;
-  if (!token) return <StudioDocumentWorkspace>
+  const studioTarget=managed?.target;
+  const studioReport=managed?.report;
+  useEffect(()=>{
+    if(!studioTarget)return;
+    void (async()=>{
+      if(managed?.list.kind!=='ready') await refreshDocuments(token);
+      await reopen(studioTarget.locator,studioTarget.doc,studioTarget.view,true);
+    })();
+    // A mounted Studio keeps its initial pin. A refreshed listing cannot silently rebase it.
+  },[studioTarget]);
+  const draftWork=Boolean(hasDrafts || siteDraft || shellDraft);
+  useEffect(()=>{
+    if(studioTarget && studioReport) studioReport(studioTarget.locator.revision.projectId,{
+      dirty:draftWork,protectedWork:hasLocalWork||libraryBlocked,busy:libraryBlocked,
+    });
+  },[studioTarget,studioReport,draftWork,hasLocalWork,libraryBlocked]);
+  if (!session) return <StudioDocumentWorkspace>
     <DevPasswordForm action="Войти" disabled={false} busy={loggingIn} error={loginError}
       onSubmit={authorize} onChange={() => setLoginError('')} />
   </StudioDocumentWorkspace>;
+  const libraryFeedback = status === 'saved' && lastWrite === CREATE_WEB_PAGE_PROJECT
+    ? <p className="live-status" data-state="saved" role="status">Проект создан.</p>
+    : recovered ? message : display === 'opened' || display === 'dirty' || status === 'saved' ? null : message;
+  if(unifiedEnabled && !managed) return <Library token={token}
+    documents={documentList.kind==='ready'?documentList.documents:[]} listState={documentList.kind}
+    truncated={documentList.kind==='ready'&&documentList.truncated}
+    busy={locked} refresh={()=>void refreshDocuments(token,true)}
+    feedback={<>{libraryFeedback}{authNotice}{reconciliation}{needsReauth && reauthorization}<ExpiredReceiptDrafts drafts={receiptDrafts} />{leaveDialog}</>} create={createFromLibrary}
+    signOut={()=>{setLogoutError(false);setLeaving('logout')}} receipt={libraryReceipt}
+    studio={(target,visible,projectName,back,close,report,acknowledgeReceipt)=><Pilot onSignedOut={onSignedOut}
+      managed={{target,visible,projectName,session,list:documentList,updateSession:setSession,back,close,report,acknowledge:acknowledgeReceipt,
+        receiptDrafts, saveReceiptDraft:draft=>{setReceiptDrafts(previous=>[...previous,draft]);void refreshDocuments(token,true);},
+        resolveExpiredCreate:()=>setStatus(previous=>previous==='receipt-expired'?'idle':previous)}}/>}/>;
+  if(!active && managed) return <StudioDocumentWorkspace actions={<div className="zs-row">
+    <button className="z-button" type="button" disabled={libraryBlocked} onClick={managed.back}>В библиотеку</button>{logout}</div>}>
+    {message}{authNotice}{reauthorization}{status==='denied'&&<button type="button" className="z-button"
+      onClick={()=>void reopen(managed.target.locator,managed.target.doc,managed.target.view,true)}>Повторить открытие</button>}
+  </StudioDocumentWorkspace>;
+  const library = libraryEnabled && <ProjectLibrary source={documentList} groups={projects} preferences={libraryPreferences}
+    onPreferences={setLibraryPreferences} blocked={libraryBlocked} currentId={projectRevision?.projectId}
+    currentTitle={active?.savedTitle} hasLocalWork={hasLocalWork} onOpen={doc => requestWorkspaceTransition({kind:'open',doc})}
+    onResume={resumeStudio} onCloseProject={() => requestWorkspaceTransition()}
+    onCreate={createFromLibrary} onRefresh={() => void refreshDocuments(token)} actions={<>{libraryFeedback}{authNotice}{reconciliation}{needsReauth && reauthorization}{logout}<ExpiredReceiptDrafts drafts={receiptDrafts} /></>}>
+    {!active && <details className="live-reference"><summary>Открыть историческую ревизию</summary><form onSubmit={reopenReference}>
+      <label htmlFor="pilot-reopen">Ссылка на ревизию</label>
+      <textarea id="pilot-reopen" maxLength={1024} value={locatorText} onChange={e => setLocatorText(e.target.value)} />
+      <button type="submit" className="z-button" disabled={libraryBlocked || Boolean(pending)}>Открыть ревизию</button>
+    </form></details>}
+  </ProjectLibrary>;
+  if (!active && libraryEnabled) return <>{library}{leaveDialog}</>;
   if (!active) return <StudioDocumentWorkspace actions={<div className="zs-row live-actions">
     <button className="z-button z-primary" type="button" disabled={locked || status === 'receipt-expired'}
       onClick={() => void write(createProject(JSON.stringify(eventPage)))}><Glyph name="plus" />Создать проект сайта</button>
@@ -701,7 +831,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   }
 
   const projectPosition = projectRevision ? [...projects.keys()].indexOf(projectRevision.projectId) : -1;
-  const projectLabel = projectPosition < 0 ? 'Проект сайта' : 'Проект сайта ' + (projectPosition + 1);
+  const projectLabel = managed?.projectName ?? (projectPosition < 0 ? 'Проект сайта' : 'Проект сайта ' + (projectPosition + 1));
   // Keep the confirmed shell visible while reading the snapshot after a page write.
   // Saving the shell still requires the exact current ProjectRevision.
   const savedSite = siteRead?.snapshot;
@@ -744,7 +874,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     <div className="live-save" data-state={display}>
       {message}{authNotice}{reconciliation}{recoveryButton}{logout}
       <ExpiredReceiptDrafts drafts={receiptDrafts.filter(draft => draft.projectId === projectRevision?.projectId)} />
-      {status === 'conflict' && <ConflictRecovery edits={edits} structure={siteDraft} shell={shellDraft} onBack={back} />}
+      {status === 'conflict' && <ConflictRecovery edits={edits} structure={siteDraft} shell={shellDraft} onBack={managed ? ()=>requestWorkspaceTransition() : back} />}
       {shellDraft && <p>Есть черновик общей оболочки.</p>}
       {confirmedSite?.kind === 'ready' && !savedSite && <p>Сохраните структуру сайта, чтобы редактировать общие Header и Footer.</p>}
       {confirmedSite?.kind === 'error' && <button type="button" className="z-button" onClick={() => setSiteRead(undefined)}>Повторить чтение структуры и оболочки</button>}
@@ -760,8 +890,8 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         <dt>Document ID</dt><dd>{confirmed.documentId}</dd>
         <dt>DocumentRevision</dt><dd data-testid="pilot-revision">{confirmed.revisionId}</dd>
         <dt>SHA-256</dt><dd data-testid="pilot-digest">{confirmed.sha256}</dd>
-        <dt><label htmlFor="pilot-reference">Ссылка на ревизию</label></dt>
-        <dd><textarea id="pilot-reference" readOnly value={JSON.stringify({ revision: confirmed.revision, documentId: confirmed.documentId })} /></dd>
+        <dt><label htmlFor={referenceId}>Ссылка на ревизию</label></dt>
+        <dd><textarea id={referenceId} readOnly value={JSON.stringify({ revision: confirmed.revision, documentId: confirmed.documentId })} /></dd>
       </dl></details>}
     </div>
   </>;
@@ -769,7 +899,9 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   // Keep each page session mounted while only the active Canvas is rendered.
   const promotingDocumentId = pending?.op === SAVE_COMPONENT_PAGE ? JSON.parse(pending.bytes).documentId : null;
   return <>
-    {projectRevision && activeId && <SiteStudio key={projectRevision.projectId} view={siteView} projectId={projectRevision.projectId}
+    {libraryEnabled && workspaceOpen && library}
+    <div className="live-studio-host" hidden={libraryEnabled && workspaceOpen}>
+    {projectRevision && activeId && managed?.visible!==false && <SiteStudio key={projectRevision.projectId} view={siteView} projectId={projectRevision.projectId}
       documents={siteDocuments} complete={siteComplete} token={token} activeId={activeId}
       busy={status === 'busy' || reauth === 'checking' || signingOut} editingLocked={locked}
       canAdd={canAdd} canSave={!writeBlocked} snapshot={confirmedSite?.snapshot ?? null} shell={shellDraft ?? persistedShell} shellDirty={shellDraft !== null}
@@ -787,6 +919,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       document={doc} projectLabel={projectLabel} onBack={back} controls={controls} shared={chrome} initialPreview={editorPreviewTarget === id} promoting={promotingDocumentId === id}
       onDraftChange={draft => { updateDocument(id, { draft }); setRecovered(false); }}
       onApply={(accepted, draft) => { updateDocument(id, { accepted, draft }); setRecovered(false); }} />)}
+    </div>
     {leaveDialog}
   </>;
 }
