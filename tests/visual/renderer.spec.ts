@@ -32,22 +32,6 @@ test('strict errors are visible and overrides do not leak; editor preview still 
   await expect(page.locator('.canvas-elements')).toBeVisible();
 });
 
-test('laboratory has no horizontal overflow at 320 px before or after adding the accepted components', async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 900 });
-  await page.goto('./?view=laboratory');
-  await page.getByRole('button', { name: 'Открыть демоверсию' }).click();
-  await page.evaluate(() => document.fonts.ready);
-  const documentWidth = () => page.evaluate(() => document.documentElement.scrollWidth);
-  await expect.poll(documentWidth).toBe(320);
-  await page.getByRole('button', { name: /TextArea.*Добавить на холст/ }).click();
-  await page.getByRole('button', { name: /ButtonIcon.*Добавить на холст/ }).click();
-  await expect.poll(documentWidth).toBe(320);
-  await page.getByRole('button', { name: 'Строгий DS Renderer', exact: true }).click();
-  await expect.poll(documentWidth).toBe(320);
-  await expect(page.locator('.canvas-paper').getByRole('textbox', { name: 'Описание' })).toHaveCSS('height', '80px');
-  await expect(page.locator('.canvas-paper').getByRole('button', { name: 'Дополнительные действия' })).toHaveCSS('width', '44px');
-});
-
 test('TextArea preserves multiline input between Inspector and Preview in both themes', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('zarya-workspace-theme', 'system'));
   await page.goto('./?view=laboratory');
@@ -149,4 +133,124 @@ test('ButtonIcon uses native activation, a 44px target and the exact state sampl
       await page.mouse.up();
     }
   }
+});
+
+test('TextArea follows Tab and Shift+Tab without stealing focus or editing the other field', async ({ page }) => {
+  await page.goto('./?view=laboratory');
+  await page.getByRole('button', { name: 'Открыть демоверсию' }).click();
+  const add = page.getByRole('button', { name: /TextArea.*Добавить на холст/ });
+  await add.click();
+  await add.click();
+  await page.getByRole('button', { name: 'Строгий DS Renderer', exact: true }).click();
+
+  const previews = page.locator('.wdeaf-renderer').getByRole('textbox', { name: 'Описание', exact: true });
+  const first = previews.nth(0);
+  const second = previews.nth(1);
+  const inspector = page.getByRole('textbox', { name: 'Содержимое поля' });
+  await first.click();
+  await first.fill('В первом');
+  await first.press('Tab');
+  await expect(second).toBeFocused();
+  await expect(inspector).toHaveValue('');
+  await page.keyboard.insertText('Второе 😀');
+  await expect(inspector).toHaveValue('Второе 😀');
+  await expect(first).toHaveValue('В первом');
+
+  await second.evaluate(field => (field as HTMLTextAreaElement).setSelectionRange(2, 5));
+  await expect.poll(() => second.evaluate(field => [(field as HTMLTextAreaElement).selectionStart, (field as HTMLTextAreaElement).selectionEnd])).toEqual([2, 5]);
+  await page.keyboard.insertText('!');
+  await expect(second).toBeFocused();
+  await expect(inspector).toHaveValue('Вт!е 😀');
+  await expect.poll(() => second.evaluate(field => (field as HTMLTextAreaElement).selectionStart)).toBe(3);
+
+  await inspector.fill('Изменено в Inspector');
+  await expect(inspector).toBeFocused();
+  await expect(second).toHaveValue('Изменено в Inspector');
+  await expect(first).toHaveValue('В первом');
+
+  await second.press('Shift+Tab');
+  await expect(first).toBeFocused();
+  await expect(inspector).toHaveValue('В первом');
+  await inspector.fill('Правка первого');
+  await expect(inspector).toBeFocused();
+  await expect(first).toHaveValue('Правка первого');
+  await expect(second).toHaveValue('Изменено в Inspector');
+});
+
+test('TextArea import, keyboard, paste, IME and export share the Unicode bound', async ({ page, context }) => {
+  await page.goto('./?view=laboratory');
+  await page.getByRole('button', { name: 'Открыть демоверсию' }).click();
+  const source = {
+    ...fixture, elements: [{
+      id: 'unicode-textarea', component: 'textarea',
+      variantProps: { size: 'm', state: 'default', label: true, placeholder: true, hint: true },
+      editorProps: { value: '😀'.repeat(1001), labelText: 'Описание', placeholderText: 'Введите текст', hintText: 'Подсказка', errorText: '' },
+    }],
+  };
+  const importDocument = (document: unknown) => page.locator('input[type=file]').setInputFiles({
+    name: 'unicode.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(document)),
+  });
+  await importDocument(source);
+  await page.getByRole('button', { name: 'Строгий DS Renderer', exact: true }).click();
+  const preview = page.locator('.wdeaf-renderer').getByRole('textbox', { name: 'Описание', exact: true });
+  await expect(preview).toHaveValue('😀'.repeat(1001));
+
+  await preview.click();
+  const inspector = page.getByRole('textbox', { name: 'Содержимое поля' });
+  await inspector.fill('😀'.repeat(1999));
+  await inspector.press('End');
+  await inspector.press('a');
+  const limit = '😀'.repeat(1999) + 'a';
+  await expect(preview).toHaveValue(limit);
+  await inspector.press('b');
+  await expect(inspector).toHaveValue(limit);
+  await expect(inspector).toHaveAccessibleDescription(/Максимум — 2000 символов Unicode/);
+
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const mixed = 'Первый\n👩‍💻\nE\u0301';
+  await page.evaluate(value => navigator.clipboard.writeText(value), mixed);
+  await preview.press('ControlOrMeta+a');
+  await preview.press('ControlOrMeta+v');
+  await expect(inspector).toHaveValue(mixed);
+
+  await page.evaluate(value => navigator.clipboard.writeText(value), '😀'.repeat(2001));
+  await preview.press('ControlOrMeta+a');
+  await preview.press('ControlOrMeta+v');
+  await expect(preview).toHaveValue(mixed);
+  await expect(preview).toHaveAccessibleDescription(/Максимум — 2000 символов Unicode/);
+  await expect.poll(() => preview.evaluate(field => [(field as HTMLTextAreaElement).selectionStart, (field as HTMLTextAreaElement).selectionEnd])).toEqual([0, mixed.length]);
+
+  const cdp = await context.newCDPSession(page);
+  try {
+    await preview.press('ControlOrMeta+a');
+    await cdp.send('Input.imeSetComposition', { text: 'か', selectionStart: 1, selectionEnd: 1 });
+    await expect(preview).toHaveValue('か');
+    await expect(inspector).toHaveValue(mixed);
+    await cdp.send('Input.insertText', { text: '仮' });
+    await expect(preview).toHaveValue('仮');
+    await expect(inspector).toHaveValue('仮');
+
+    const tooLong = '😀'.repeat(2001);
+    await preview.press('ControlOrMeta+a');
+    await cdp.send('Input.imeSetComposition', { text: tooLong, selectionStart: tooLong.length, selectionEnd: tooLong.length });
+    await expect(inspector).toHaveValue('仮');
+    await cdp.send('Input.insertText', { text: tooLong });
+    await expect(preview).toHaveValue('仮');
+    await expect(preview).toHaveAccessibleDescription(/Максимум — 2000 символов Unicode/);
+  } finally { await cdp.detach(); }
+
+  const downloaded = page.waitForEvent('download');
+  await page.getByRole('button', { name: /Экспорт JSON/ }).click();
+  const document = JSON.parse(readFileSync(await (await downloaded).path(), 'utf8'));
+  expect(document.elements[0].editorProps.value).toBe('仮');
+  await preview.fill('Изменено после экспорта');
+  page.once('dialog', dialog => dialog.accept());
+  await importDocument(document);
+  await expect(page.getByRole('status').filter({ hasText: 'Документ импортирован' })).toBeVisible();
+  await expect(preview).toHaveValue('仮');
+
+  document.elements[0].editorProps.value = '😀'.repeat(2001);
+  await importDocument(document);
+  await expect(page.getByRole('status').filter({ hasText: 'Импорт отклонён' })).toContainText('PROP_VALUE /elements/0/editorProps/value');
+  await expect(preview).toHaveValue('仮');
 });

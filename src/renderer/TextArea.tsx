@@ -1,7 +1,8 @@
-import { useId, type CSSProperties } from 'react';
+import { useId, useState, type CSSProperties } from 'react';
 import { tokens } from '../design-system/catalog.generated';
 import type { ScreenElement } from '../design-system';
 import { sourceNode } from './prepare';
+import { useDsTextInput } from '../ui/useDsTextInput';
 
 type TextAreaElement = Extract<ScreenElement, { component: 'textarea' }>;
 
@@ -18,13 +19,17 @@ export function TextArea({ element, onChange }: { element: TextAreaElement; onCh
   const messageId = fieldId + '-message';
   const { labelText, placeholderText, hintText, errorText, value } = element.editorProps;
   const error = element.variantProps.state === 'error';
+  const [previewValue, setPreviewValue] = useState(value);
+  const input = useDsTextInput(onChange ? value : previewValue, next => {
+    if (onChange) onChange({ ...element, editorProps: { ...element.editorProps, value: next } });
+    else setPreviewValue(next);
+  });
   return <div className="wdr-textarea" style={palette} data-ds-component="textarea" data-figma-node={sourceNode(element)!}
     data-state={element.variantProps.state}>
     <label htmlFor={fieldId}>{labelText.trim() || 'Описание'}</label>
-    <textarea id={fieldId} aria-describedby={messageId} aria-invalid={error || undefined} maxLength={2000}
-      placeholder={placeholderText} {...(onChange ? {
-        value, onChange: event => onChange({ ...element, editorProps: { ...element.editorProps, value: event.currentTarget.value } }),
-      } : { defaultValue: value })} />
+    <textarea id={fieldId} aria-describedby={input.message ? messageId + ' ' + input.messageId : messageId}
+      placeholder={placeholderText} {...input.field} aria-invalid={error || input.field['aria-invalid']} />
     <p id={messageId}>{error ? 'Ошибка: ' + (errorText.trim() || 'Проверьте введённый текст.') : hintText}</p>
+    {input.message && <p id={input.messageId} role="status">{input.message}</p>}
   </div>;
 }

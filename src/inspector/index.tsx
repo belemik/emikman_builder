@@ -1,3 +1,4 @@
+import { useDsTextInput } from '../ui/useDsTextInput';
 import { useId, useState } from 'react';
 import { Icon } from '../ui';
 import { definition, type PropDefinition, type PropValue } from '../registry';
@@ -22,6 +23,17 @@ function ButtonIconSamples() {
     </div>
   </>;
 }
+function PropertyTextField({ value, update, label }: {
+  value: string; update: (value: string) => void; label?: string;
+}) {
+  const input = useDsTextInput(value, update);
+  const description = input.message ? input.messageId : undefined;
+  return <>
+    {label ? <textarea {...input.field} aria-label={label} aria-describedby={description} rows={5} />
+      : <input {...input.field} aria-describedby={description} />}
+    {input.message && <small id={input.messageId} role="status">{input.message}</small>}
+  </>;
+}
 export function Inspector({ element, onChange }: { element?: CanvasElement; onChange: (element: CanvasElement) => void }) {
   if (!element) return <div className="inspector-empty"><Icon name="settings-01" /><h3>Выберите элемент</h3><p className="muted">Его варианты и содержимое появятся здесь.</p></div>;
   const entry = definition(element.component);
@@ -34,7 +46,8 @@ export function Inspector({ element, onChange }: { element?: CanvasElement; onCh
       <span>{key === 'label' && group === 'variantProps' ? 'Показывать подпись' : textArea && key === 'value' ? 'Содержимое поля' : textArea && key === 'hintText' ? 'Текст подсказки' : textArea && key === 'errorText' ? 'Текст ошибки' : labels[key] ?? key} <code>{key}</code></span>
       {prop.type === 'enum' ? <select disabled={fixed} value={String(element![group][key])} onChange={e => update(e.target.value)}>{prop.values.map(value => <option key={value}>{value}</option>)}</select>
         : prop.type === 'boolean' ? <input type="checkbox" disabled={fixed} checked={Boolean(element![group][key])} onChange={e => update(e.target.checked)} />
-        : key === 'optionsText' || (textArea && key === 'value') ? <textarea aria-label={key === 'optionsText' ? 'Варианты списка optionsText' : 'Содержимое поля'} maxLength={2000} rows={5} value={String(element![group][key])} onChange={e => update(e.target.value)} /> : <input maxLength={2000} value={String(element![group][key])} onChange={e => update(e.target.value)} />}
+        : <PropertyTextField key={element!.id} value={String(element![group][key])} update={update}
+          label={key === 'optionsText' ? 'Варианты списка optionsText' : textArea && key === 'value' ? 'Содержимое поля' : undefined} />}
       {prop.note && <small>{prop.note}</small>}
     </label>;
   }
