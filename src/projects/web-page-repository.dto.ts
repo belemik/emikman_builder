@@ -17,6 +17,12 @@ export const isWebPageSave = (op: unknown): op is typeof SAVE_WEB_PAGE | typeof 
   op === SAVE_WEB_PAGE || op === SAVE_COMPONENT_PAGE;
 export const READ_WEB_PAGE = 'read-web-page-v1';
 
+// ADD uses SAVE_WEB_PAGE in Storage but retains its own operation on the wire.
+export function hasWebStudioReceiptDeadline(op: unknown): boolean {
+  return isWebPageSave(op) || op === CREATE_WEB_PAGE_PROJECT || op === ADD_WEB_PAGE_DOCUMENT
+    || op === SITE_WRITE || op === SHELL_WRITE;
+}
+
 export interface WebPageSaveRequestV1 extends WriteGuardDTO {
   readonly dtoVersion: typeof WEB_PAGE_COMMAND_VERSION;
   readonly projectId: string;

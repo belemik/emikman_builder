@@ -521,7 +521,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       if (response.kind === 'session-expired') {
         setNeedsReauth(true);
         setStatus('auth-required');
-        return;
+        return false;
       }
       const result = await openPage(response, locator);
       if (listing && (result.confirmed.revisionId !== listing.revisionId || result.confirmed.sha256 !== listing.sha256)) {
@@ -533,25 +533,36 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         setSiteView(view);
       }
       setStatus(previous === 'conflict' || previous === 'write-rejected' || previous === 'receipt-expired' && projectRevision ? previous : 'opened');
+      return true;
     } catch {
       setStatus(previous === 'conflict' || previous === 'write-rejected' || previous === 'receipt-expired' ? previous : 'denied');
+      return false;
     }
   }
 
-  function selectPage(doc: WebPageDocumentSummary, inPreview = false) {
-    if (!projectRevision || status === 'busy' || pending || reauth === 'checking' || doc.documentId === activeId) return;
-    setEditorPreviewTarget(inPreview ? doc.documentId : undefined);
-    if (opened.has(doc.documentId)) {
+  async function selectPage(doc: WebPageDocumentSummary, inPreview = false, openEditor = false) {
+    if (!projectRevision || status === 'busy' || pending || reauth === 'checking'
+      || (!openEditor && doc.documentId === activeId)) return;
+    const openedPage = opened.get(doc.documentId);
+    if (openedPage) {
+      if (openEditor && (doc.revision.id !== projectRevision.id || openedPage.confirmed.revisionId !== doc.revisionId
+        || openedPage.confirmed.sha256 !== doc.sha256)) {
+        setStatus('denied');
+        return;
+      }
       setActiveId(doc.documentId);
       setRecovered(false);
       setReauth('idle');
       setStatus(status === 'conflict' || status === 'write-rejected' || status === 'receipt-expired' ? status : 'opened');
-      return;
+    } else {
+      // A listing can observe another writer. Select from the project's pinned
+      // snapshot so switching pages does not advance CAS for local drafts.
+      const sameRevision = doc.revision.id === projectRevision.id;
+      if (openEditor && !sameRevision) { setStatus('denied'); return; }
+      if (!await reopen({ revision: projectRevision, documentId: doc.documentId }, sameRevision ? doc : undefined)) return;
     }
-    // A listing can observe another writer. Select from the project's pinned
-    // snapshot so switching pages does not advance CAS for local drafts.
-    const sameRevision = doc.revision.id === projectRevision.id;
-    void reopen({ revision: projectRevision, documentId: doc.documentId }, sameRevision ? doc : undefined);
+    setEditorPreviewTarget(inPreview ? doc.documentId : undefined);
+    if (openEditor) setSiteView('editor');
   }
 
   function reopenReference(e: FormEvent<HTMLFormElement>) {
@@ -811,7 +822,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       onAdd={appendPage} onSave={manifest => void write(saveSite(projectRevision, manifest))}
       onRetry={() => setSiteRead(undefined)}
       onView={setSiteView} onWorkspace={back} onDraftChange={setSiteDraft}
-      onEdit={doc => { if (!locked) { selectPage(doc); setSiteView('editor'); } }} />}
+      onEdit={doc => { if (!locked) void selectPage(doc, false, true); }} />}
     {[...opened].map(([id, doc]) => <StudioEditor key={id} active={id === activeId && siteView === 'editor'}
       document={doc} projectLabel={projectLabel} onBack={back} controls={controls} shared={chrome} initialPreview={editorPreviewTarget === id} promoting={promotingDocumentId === id}
       onDraftChange={draft => { updateDocument(id, { draft }); setRecovered(false); }}

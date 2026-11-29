@@ -8,7 +8,7 @@ import type {TestPrincipalBoundary,TestResourceReference} from './verified-princ
 import {assertBTestVolume,createBTestFile,type BVolume} from './b-test-volume';
 import {BTestLedger,text,number,type BRow} from './b-test-ledger';
 import {
- CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, SAVE_COMPONENT_PAGE, isWebPageSave, WEB_PAGE_DOCUMENT_LIMIT, COMPONENT_PAGE_MANIFEST_PROFILE,
+ CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, SAVE_COMPONENT_PAGE, isWebPageSave, hasWebStudioReceiptDeadline, WEB_PAGE_DOCUMENT_LIMIT, COMPONENT_PAGE_MANIFEST_PROFILE,
  WEB_PAGE_MANIFEST_PROFILE, isWebPageOperation, isWebPageWorkspaceOperation, type WebPageDocumentHead, type WebPageDocumentSummary,
 } from '../../src/projects/web-page-repository.dto';
 import { parseSiteMetadata, pinSite, SITE_PROJECT_PROFILE, SITE_READ, SITE_WRITE, type PersistedSite } from '../../src/projects/site-manifest.dto';
@@ -213,7 +213,7 @@ export class BTestRepository {
   if(time(this.clock)>=number(i,'expires_ms')) {
    // Report the deadline of the matched intent without reporting its outcome.
    const workspace=this.options.webPageProfile==='workspace-v1'||isSiteProfile(this.options.webPageProfile);
-   const workspaceReceipt=statusOnly&&workspace&&(op===CREATE_WEB_PAGE_PROJECT||isWebPageSave(op));
+   const workspaceReceipt=statusOnly&&workspace&&hasWebStudioReceiptDeadline(op);
    return fail(workspaceReceipt?'receipt-expired':'unknown-outcome');
   }
   if(i.state==='REJECTED')return i.reason==='EXPECTED_REVISION_MISMATCH'?conflict('EXPECTED_REVISION_MISMATCH'):fail('invalid');

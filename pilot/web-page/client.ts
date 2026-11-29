@@ -4,7 +4,7 @@ import { parsePersistedSite, parseSiteMetadata, siteMetadata, SITE_COMMAND_VERSI
 import { hasEntityIdShape } from '../../src/projects/compatibility';
 import type { ProjectRevisionReferenceDTO } from '../../src/projects/repository.dto';
 import {
-  ADD_WEB_PAGE_DOCUMENT, CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, WEB_PAGE_COMMAND_VERSION,
+  ADD_WEB_PAGE_DOCUMENT, CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, WEB_PAGE_COMMAND_VERSION, hasWebStudioReceiptDeadline,
   SAVE_COMPONENT_PAGE, COMPONENT_PAGE_COMMAND_VERSION, COMPONENT_PAGE_MANIFEST_PROFILE, isWebPageSave,
   WEB_PAGE_DOCUMENT_LIMIT, WEB_PAGE_MANIFEST_PROFILE, WEB_PAGE_WORKSPACE_COMMAND_VERSION, type WebPageDocumentSummary,
 } from '../../src/projects/web-page-repository.dto';
@@ -79,7 +79,7 @@ export async function dispatch(token: string, command: Command, status = false):
   if (envelope?.scope !== WEB_PAGE_WORKSPACE_HTTP_SCOPE) throw Error('C_SCOPE');
   const result = record(envelope.result);
   if (result?.kind === 'receipt-expired') {
-    if (status && response.status === 410 && (command.op === CREATE_WEB_PAGE_PROJECT || isWebPageSave(command.op))) return result;
+    if (status && response.status === 410 && hasWebStudioReceiptDeadline(command.op)) return result;
     throw Error('C_RESULT_UNCONFIRMED');
   }
   if (result && (response.ok || response.status === 409 || response.status === 422)) return result;

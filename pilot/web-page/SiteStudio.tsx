@@ -18,9 +18,9 @@ export type SiteEdits = {
 };
 type ReadState = { key: string; kind: 'ready'; page: EditableWebPage } | { key: string; kind: 'loading' | 'error' };
 
-function SitePreview({ manifest, token, documents, shell, shellDirty, onEdit }: {
+function SitePreview({ manifest, token, documents, shell, shellDirty, editingLocked, onEdit }: {
   manifest: SiteManifest; token: string; documents: readonly WebPageDocumentSummary[];
-  shell: SiteShell | null; shellDirty: boolean;
+  shell: SiteShell | null; shellDirty: boolean; editingLocked: boolean;
   onEdit: (document: WebPageDocumentSummary) => void;
 }) {
   const [width, setWidth] = useState(1080);
@@ -83,7 +83,9 @@ function SitePreview({ manifest, token, documents, shell, shellDirty, onEdit }: 
         onClick={() => setPath('/' + page.slug)}>{page.title}</a>)}
     </nav>}
     <h2 ref={heading} tabIndex={-1}>{selected?.title ?? 'Маршрут не поддерживается'}</h2>
-    {doc && <button className="z-button" type="button" onClick={() => onEdit(doc)}>Редактировать эту страницу</button>}
+    {doc && <button className="z-button" type="button"
+      disabled={editingLocked || state.key !== readKey || state.kind !== 'ready'}
+      onClick={() => onEdit(doc)}>Редактировать эту страницу</button>}
     {!selected ? <p role="status">У проекта нет страницы по этому адресу.</p>
       : state.key !== readKey || state.kind === 'loading' ? <p role="status">Загружаем подтверждённую страницу…</p>
         : state.kind === 'error' ? <p role="alert">Не удалось открыть подтверждённую ревизию. Проверьте сессию и вернитесь в редактор.</p>
@@ -190,7 +192,8 @@ export function SiteStudio({ view, projectId, documents, complete, token, active
     {view === 'site' && <p>Навигация показывает текущую структуру сайта. Содержимое страниц открывается по подтверждённым ревизиям.</p>}
     {siteState === 'loading' && <p aria-live="polite">Читаем подтверждённую структуру…</p>}
     {siteState === 'error' && <p role="alert">Не удалось прочитать структуру. <button type="button" className="z-button" onClick={onRetry}>Повторить чтение</button></p>}
-    {view === 'site' && !issue && siteState === 'ready' ? <SitePreview manifest={preview} token={token} documents={documents} shell={shell} shellDirty={shellDirty} onEdit={onEdit} />
+    {view === 'site' && !issue && siteState === 'ready' ? <SitePreview manifest={preview} token={token} documents={documents} shell={shell} shellDirty={shellDirty}
+      editingLocked={busy || editingLocked} onEdit={onEdit} />
       : view === 'structure' && siteState === 'ready' && <ol className="live-site-pages" aria-label="Порядок страниц">
         {pages.map((page, index) => {
           const rowId = homeName + '-row-' + page.documentId;

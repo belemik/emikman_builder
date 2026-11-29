@@ -855,6 +855,164 @@ for (const concurrentSave of [false, true]) {
   });
 }
 
+for (const operation of ['add-web-page-document-v1', 'save-site-manifest-v1', 'save-site-shell-v1'] as const) {
+  test('real receipt deadline for ' + operation + ' preserves drafts and reopens the committed revision', async ({ page }, info) => {
+    test.setTimeout(115_000);
+    const children: Instance[] = [];
+    try {
+      const server = await start(children);
+      await enter(page, server);
+      await create(page);
+      const docs = page.getByRole('region', { name: 'Мои документы' });
+      const pages = page.getByRole('navigation', { name: 'Страницы проекта' });
+      const original = (await page.getByTestId('pilot-revision').textContent())!;
+      await edit(page, 'Применённый черновик A', 'Применённый текст A');
+      await page.getByLabel(/^Основной текст/).fill('Неприменённый черновик A · 😀');
+      const shell = operation === 'save-site-shell-v1';
+      const structure = operation === 'save-site-manifest-v1';
+      if (structure || shell) {
+        await pages.getByRole('button', { name: 'Структура сайта' }).press('Enter');
+        if (shell) {
+          await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+          await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+          await page.getByRole('button', { name: 'Вернуться в Editor' }).click();
+          await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Header', exact: true }).press('Enter');
+          await page.getByLabel('Название сайта').fill('Сохранённая оболочка');
+          await page.getByLabel('Подтверждаю изменение общих компонентов').check();
+        } else {
+          await page.getByRole('textbox', { name: 'Slug', exact: true }).fill('new-route');
+        }
+      }
+
+      const commands: Array<string | null> = [], checks: Array<string | null> = [];
+      page.on('request', request => {
+        if (request.url().endsWith('/commands/' + operation)) commands.push(request.postData());
+        if (request.url().endsWith('/status/' + operation)) checks.push(request.postData());
+      });
+      let commitTime = 0, committedProject = '', addedDocument = '';
+      const commandPath = '**/commands/' + operation, statusPath = '**/status/' + operation;
+      await page.route(commandPath, async route => {
+        const response = await route.fetch({ maxRetries: 0 });
+        expect(response.status()).toBe(200);
+        const result = (await response.json()).result;
+        expect(result.kind).toBe('committed');
+        committedProject = result.receipt.revision.id;
+        addedDocument = result.receipt.document?.documentId ?? '';
+        commitTime = Date.now();
+        await route.abort('failed');
+      }, { times: 1 });
+      const action = page.getByRole('button', {
+        name: shell ? 'Сохранить Site Shell' : structure ? 'Сохранить структуру' : 'Добавить страницу', exact: true,
+      });
+      await action.click();
+      const status = page.getByTestId('storage-status');
+      await expect(status).toContainText('Исход сохранения неизвестен');
+      expect(committedProject).not.toBe('');
+      expect(commitTime).toBeGreaterThan(0);
+
+      const check = page.getByRole('button', { name: 'Проверить receipt' });
+      await page.route(statusPath, route => route.abort('internetdisconnected'), { times: 1 });
+      await check.click();
+      await expect(status).toContainText('Исход сохранения неизвестен');
+      await expect(check).toBeEnabled();
+      await expect(action).toBeDisabled();
+
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, 65_100 - (Date.now() - commitTime))));
+      const checkReceipt = page.waitForResponse(response => response.url().endsWith('/status/' + operation));
+      await check.click();
+      const expired = await checkReceipt;
+      const result = (await expired.json()).result;
+      const report = { operation, secondsSinceCommit: (Date.now() - commitTime) / 1000, http: expired.status(), kind: result.kind, commands: commands.length, statusRequests: checks.length };
+      writeFileSync(info.outputPath('deadline.json'), JSON.stringify(report, null, 2));
+      expect(report.secondsSinceCommit).toBeGreaterThanOrEqual(65);
+      expect(expired.status()).toBe(410);
+      expect(result.kind).toBe('receipt-expired');
+      expect(result.receipt).toBeUndefined();
+      expect(result.operationStatus).toBeUndefined();
+      await expect(status).toContainText('Срок проверки receipt истёк. Исход операции не подтверждён.');
+      await expect(check).toHaveCount(0);
+      await page.getByRole('button', { name: 'К моим документам', exact: true }).click();
+
+      const recovery = page.getByRole('region', { name: 'Правки после истечения receipt' });
+      await recovery.locator('summary').click();
+      const savedDraft = JSON.parse(await recovery.getByLabel('Правки для ручного копирования').inputValue());
+      const [entry] = Array.isArray(savedDraft) ? savedDraft : savedDraft.documents;
+      expect(entry.revisionId).toBe(original);
+      expect(entry.applied.hero.heading).toBe('Применённый черновик A');
+      expect(entry.draft.hero.body).toBe('Неприменённый черновик A · 😀');
+      if (structure) expect(Object.values(savedDraft.structure.pages)).toContainEqual({ slug: 'new-route' });
+      if (shell) expect(savedDraft.shell.header.siteName).toBe('Сохранённая оболочка');
+
+      if (addedDocument) await expect(docs.getByRole('button', { name: 'Вторая страница события', exact: true })).toHaveCount(1);
+      await docs.getByRole('button', { name: 'День открытых мастерских', exact: true }).click();
+      await page.getByText('Подтверждённая ревизия', { exact: true }).click();
+      const locator = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(locator.revision.id).toBe(committedProject);
+      await expect(page.getByTestId('pilot-revision')).toHaveText(original);
+      await expect(recovery).toBeVisible();
+      expect(commands).toHaveLength(1);
+      expect(checks).toEqual([commands[0], commands[0]]);
+    } finally { await cleanup(children); }
+  });
+}
+
+test('a failed Preview-to-Editor read keeps Preview open and never saves to the previously active page', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    await enter(page, server);
+    await create(page);
+    const pages = page.getByRole('navigation', { name: 'Страницы проекта' });
+    await pages.getByRole('button', { name: 'Добавить страницу' }).click();
+    await expect(pages.getByRole('button', { name: 'Вторая страница события' })).toHaveAttribute('aria-current', 'page');
+    await pages.getByRole('button', { name: 'Добавить страницу' }).click();
+    await expect(pages.getByRole('button', { name: 'Страница события 3' })).toHaveAttribute('aria-current', 'page');
+    await pages.getByRole('button', { name: 'Структура сайта' }).click();
+    await page.getByRole('list', { name: 'Порядок страниц' }).getByRole('listitem')
+      .filter({ has: page.locator('input[value="День открытых мастерских"]') }).getByRole('radio', { name: 'Главная' }).check();
+    await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+    await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+    await page.getByRole('button', { name: 'К Workspace' }).click();
+    await page.getByRole('region', { name: 'Мои документы' }).getByRole('button', { name: 'День открытых мастерских', exact: true }).click();
+    await expect(pages.getByRole('button', { name: 'День открытых мастерских', exact: true })).toHaveAttribute('aria-current', 'page');
+    await pages.getByRole('button', { name: 'Структура сайта' }).click();
+    await page.getByRole('button', { name: 'Preview сайта', exact: true }).click();
+    const preview = page.getByRole('region', { name: 'Preview сайта' });
+    await expect(preview.locator('article').getByRole('heading', { name: 'День открытых мастерских', exact: true })).toBeVisible();
+    const readPath = '/commands/read-web-page-v1';
+    const loaded = page.waitForResponse(r => r.url().endsWith(readPath));
+    await preview.getByRole('link', { name: 'Вторая страница события' }).click();
+    const previewRead = await loaded;
+    expect(previewRead.status()).toBe(200);
+    const target = JSON.parse(previewRead.request().postData()!);
+    await expect(preview.locator('article').getByRole('heading', { name: 'Вторая страница события' })).toBeVisible();
+    await page.route('**' + readPath, route => route.fulfill({ status: 503,
+      json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY', outcome: 'NOT_ADMITTED' },
+    }), { times: 1 });
+    const failed = page.waitForResponse(r => r.url().endsWith(readPath) && r.status() === 503);
+    const open = preview.getByRole('button', { name: 'Редактировать эту страницу' });
+    await open.press('Enter');
+    expect(JSON.parse((await failed).request().postData()!)).toEqual(target);
+    await expect(page.getByTestId('storage-status')).toHaveText('Не удалось открыть указанную ревизию.');
+    await evidence(page, info, 'preview-open-refused');
+    await expect(preview).toBeVisible();
+    const saves = page.getByRole('button', { name: 'Сохранить', exact: true });
+    await expect(saves).toHaveCount(0);
+
+    const reopened = page.waitForResponse(r => r.url().endsWith(readPath) && r.status() === 200);
+    await open.press('Enter');
+    expect(JSON.parse((await reopened).request().postData()!)).toEqual(target);
+    await expect(pages.getByRole('button', { name: 'Вторая страница события' })).toHaveAttribute('aria-current', 'page');
+    await edit(page, 'Сохранить только в B');
+    const saveResponse = page.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+    await saves.click();
+    const written = await saveResponse;
+    expect(written.status()).toBe(200);
+    expect((await written.json()).result.receipt.document.documentId).toBe(target.documentId);
+  } finally { await cleanup(children); }
+});
+
+
 test('document discovery exposes bounded loading and error states and supports safe retry', async ({ page }) => {
   const children: Instance[] = [];
   try {
@@ -1542,7 +1700,9 @@ for (const width of [1440, 768, 390, 320]) {
       await expect(site.locator('article').getByRole('heading', { name: 'Страница события 3' })).toBeVisible();
       await evidence(fresh, info, 'persisted-preview-' + width);
       await site.getByRole('link', { name: 'Открытие' }).press('Enter');
-      await site.getByRole('button', { name: 'Редактировать эту страницу' }).press('Enter');
+      const editPreviewPage = site.getByRole('button', { name: 'Редактировать эту страницу' });
+      await expect(editPreviewPage).toBeEnabled();
+      await editPreviewPage.press('Enter');
       await fresh.getByText('Подтверждённая ревизия', { exact: true }).click();
       await expect(fresh.getByTestId('pilot-revision')).toHaveText(first.document.revisionId);
       await expect(fresh.getByTestId('pilot-digest')).toHaveText(first.document.sha256);
