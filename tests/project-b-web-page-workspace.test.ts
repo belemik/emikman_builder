@@ -84,6 +84,31 @@ test('Atomic WebPage create after SQL commit recovers the single account-scoped 
   } finally { reopened.close(); }
 });
 
+test('Workspace expiry describes only the matching status window and never reuses the write key', t => {
+  const e = fixture(t);
+  const c = create('expires');
+  const committed = receipt(e.repo.execute(e.principal, c));
+  assert.equal(receipt(e.repo.reconcile(e.principal, c)).document.revisionId, committed.document.revisionId);
+  e.advance(65_000);
+  const expired = e.repo.reconcile(e.principal, c);
+  assert.equal(expired.kind, 'receipt-expired');
+  assert.equal(Object.hasOwn(expired, 'receipt'), false);
+  assert.equal(Object.hasOwn(expired, 'operationStatus'), false);
+  assert.equal(e.repo.reconcile(e.other, c).kind, 'unknown-outcome');
+  assert.equal(e.repo.reconcile(e.principal, create('never-issued')).kind, 'unknown-outcome');
+  const changed = command(CREATE_WEB_PAGE_PROJECT, {
+    dtoVersion: WEB_PAGE_WORKSPACE_COMMAND_VERSION, idempotencyKey: 'expires', payload: event.trim(),
+  });
+  const mismatch = e.repo.reconcile(e.principal, changed);
+  assert.equal(mismatch.kind, 'conflict');
+  assert.equal(mismatch.reason, 'IDEMPOTENCY_KEY_REUSED');
+  assert.equal(e.repo.execute(e.principal, c).kind, 'unknown-outcome');
+  assert.deepEqual(counts(e.repo), Array(8).fill(1));
+
+  e.ledger.database.exec("UPDATE meta SET mode='FENCED'");
+  assert.equal(e.repo.reconcile(e.principal, c).kind, 'unknown-outcome');
+});
+
 test('Workspace discovery is capped and remains owner-scoped across multiple confirmed heads', t => {
   const e = fixture(t);
   let r = receipt(e.repo.execute(e.principal, create('first')));

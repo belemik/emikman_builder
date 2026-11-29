@@ -27,14 +27,14 @@ export const B_FINGERPRINT_PROFILE='zarya.p04.b.command.test/v1';
 const limits=Object.freeze({metadataBytes:32768,projects:32,revisions:128,intents:512,receiptWindowMs:60000});
 const boundary={scope:'B_TEST_ONLY',productionAuthority:'NOT_GRANTED',persistencePermission:'NOT_GRANTED',executionPermission:'NOT_GRANTED',trustedAdmission:'NOT_IMPLEMENTED'} as const;
 export type BResult=typeof boundary&({kind:'committed';receipt:BReceipt;operationId:string;operationStatus:'COMMITTED'}|
- {kind:'denied'|'invalid'|'unavailable'|'unknown-outcome'}|{kind:'conflict';reason:'EXPECTED_REVISION_MISMATCH'|'IDEMPOTENCY_KEY_REUSED'}|
+ {kind:'denied'|'invalid'|'unavailable'|'unknown-outcome'|'receipt-expired'}|{kind:'conflict';reason:'EXPECTED_REVISION_MISMATCH'|'IDEMPOTENCY_KEY_REUSED'}|
  {kind:'project';project:ProjectMetadataSnapshot;recoveryState:string}|{kind:'project-page';projects:readonly ProjectMetadataSnapshot[];nextCursor:null;recoveryState:string}|
  {kind:'web-page-list';documents:readonly WebPageDocumentSummary[];truncated:boolean}|
  {kind:'web-page';projectRevision:ProjectRevisionReferenceDTO;document:WebPageDocumentHead & {payload:Uint8Array};recoveryState:string}|
  {kind:'revision';revision:ProjectRevisionView;recoveryState:string}|{kind:'revision-page';revisions:readonly ProjectRevisionView[];nextCursor:null;recoveryState:string});
 export type BSqliteContention = 'SQLITE_BUSY' | 'SQLITE_LOCKED';
 export type BFault='after-snapshot'|'after-intent'|'before-main'|'after-web-project'|'after-web-page-payload'|'after-revision'|'after-head'|'after-receipt'|'after-status'|'after-audit'|'before-commit'|'after-main-commit'|'after-ledger-commit';
-const fail=(kind:'denied'|'invalid'|'unavailable'|'unknown-outcome'):BResult=>({...boundary,kind});
+const fail=(kind:'denied'|'invalid'|'unavailable'|'unknown-outcome'|'receipt-expired'):BResult=>({...boundary,kind});
 const conflict=(reason:'EXPECTED_REVISION_MISMATCH'|'IDEMPOTENCY_KEY_REUSED'):BResult=>({...boundary,kind:'conflict',reason});
 function isRecord(v:RequestJson):v is RequestRecord {return v!==null&&typeof v==='object'&&!Array.isArray(v);}
 function rec(v:RequestJson):RequestRecord {if(!isRecord(v))throw Error('B_SNAPSHOT');return v;}
@@ -166,7 +166,7 @@ export class BTestRepository {
    const early=this.ledger.locked<BResult|null>(()=>{
     if(!this.current())return fail('unknown-outcome');if(this.authorize(principal,op,d)!==account)return fail('denied');
     const intent=this.ledger.find(account!,scope,op,key);
-    if(intent){if(intent.fingerprint!==fp)return conflict('IDEMPOTENCY_KEY_REUSED');return this.replay(principal,op,d,intent);}
+    if(intent){if(intent.fingerprint!==fp)return conflict('IDEMPOTENCY_KEY_REUSED');return this.replay(principal,op,d,intent,statusOnly);}
     if(statusOnly||text(this.ledger.meta(),'mode')!=='ACTIVE')return fail('unknown-outcome');
     const n=this.ledger.database.prepare('SELECT count(*) n FROM intents WHERE account=?').get(account!)?.n;if(typeof n!=='number'||n>=limits.intents)throw Error('B_INTENT_BUDGET');
     opId='bop_'+randomUUID();this.ledger.database.prepare("INSERT INTO intents VALUES(?,?,?,?,?,?,?,?,'PREPARED',NULL)").run(account!,scope,op,key,fp,opId,number(this.ledger.meta(),'generation'),time(this.clock)+limits.receiptWindowMs);return null;
@@ -187,8 +187,13 @@ export class BTestRepository {
    });this.fault?.('after-ledger-commit');return result;
   }catch(error){this.observeSqliteContention(error);if(opId)try{this.ledger.locked(()=>{if(!this.consistentLedger())this.ledger.database.exec("UPDATE meta SET mode='FENCED'");});}catch{}return opId?fail('unknown-outcome'):fail('unavailable');}
  }
- private replay(principal:unknown,op:BOperation,d:RequestRecord,i:BRow):BResult {
-  if(time(this.clock)>=number(i,'expires_ms')||text(this.ledger.meta(),'mode')!=='ACTIVE')return fail('unknown-outcome');
+ private replay(principal:unknown,op:BOperation,d:RequestRecord,i:BRow,statusOnly:boolean):BResult {
+  if(text(this.ledger.meta(),'mode')!=='ACTIVE')return fail('unknown-outcome');
+  if(time(this.clock)>=number(i,'expires_ms')) {
+   // Report the deadline of the matched intent without reporting its outcome.
+   const workspaceReceipt=statusOnly&&this.options.webPageProfile==='workspace-v1'&&(op===CREATE_WEB_PAGE_PROJECT||op===SAVE_WEB_PAGE);
+   return fail(workspaceReceipt?'receipt-expired':'unknown-outcome');
+  }
   if(i.state==='REJECTED')return i.reason==='EXPECTED_REVISION_MISMATCH'?conflict('EXPECTED_REVISION_MISMATCH'):fail('invalid');
   const r=this.database.prepare('SELECT * FROM receipts WHERE op_id=?').get(text(i,'op_id'));if(!r)return fail('unknown-outcome');
   if(!this.agree(i,r))throw Error('B_REPLAY_LINK');if(this.authorize(principal,op,d,r)!==i.account)return fail('denied');

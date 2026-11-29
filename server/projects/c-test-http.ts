@@ -205,7 +205,8 @@ export async function startCTestHttp(options:CTestOptions={}) {
    if(!canDeliver())cFail(401,'C_SESSION');if(signal.aborted)cFail(504,'C_TIMEOUT');
    const edit=operation===SAVE_WEB_PAGE&&mode==='command'&&receipt?.replayed===false&&reply.webPageEdit===true;
    if(result.kind==='committed'&&(options.dropCommittedOnce||web?.dropEditResponseOnce&&edit)&&!dropped){dropped=true;errorCode='C_REPLY_DROPPED';res.destroy();return;}
-   const status=result.kind==='conflict'?409:result.kind==='invalid'?422:result.kind==='unavailable'?503:result.kind==='unknown-outcome'?503:200;
+   const status=result.kind==='receipt-expired'?410:result.kind==='conflict'?409:result.kind==='invalid'?422
+    :result.kind==='unavailable'||result.kind==='unknown-outcome'?503:200;
    // No awaits between the final delivery check and res.end.
    if(!res.destroyed&&!res.writableEnded){
     httpStatus=status;

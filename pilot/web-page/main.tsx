@@ -21,12 +21,15 @@ import {
 type DocumentList = { kind: 'idle' | 'loading' | 'error' } |
   { kind: 'ready'; documents: readonly WebPageDocumentSummary[]; truncated: boolean };
 type Status = 'opened' | 'idle' | 'dirty' | 'busy' | 'saved' | 'invalid' | 'conflict' | 'write-rejected'
-  | 'unknown' | 'denied' | 'auth-required' | 'not-admitted';
+  | 'unknown' | 'receipt-expired' | 'denied' | 'auth-required' | 'not-admitted';
+type HeroEdits = Pick<ReturnType<typeof useEventSession>, 'heading' | 'body'>;
+type ExpiredSaveDraft = { documentId: string; revisionId: string; current: HeroEdits; applied: HeroEdits };
 const labels: Record<Status, string> = {
   opened: 'Открыта подтверждённая ревизия', idle: 'Синтетический режим', dirty: 'Изменено', busy: 'Выполняется запрос…',
   saved: 'Сохранено', invalid: 'Ошибка валидации', conflict: 'Конфликт ревизий',
   'write-rejected': 'Сохранение отклонено. Правки остались в редакторе.',
   unknown: 'Исход сохранения неизвестен. Проверьте исходный receipt.',
+  'receipt-expired': 'Срок проверки receipt истёк. Исход операции не подтверждён. Актуальную версию можно открыть из «Моих документов».',
   denied: 'Не удалось открыть указанную ревизию.',
   'auth-required': 'Сессия недействительна. Введите новый код, затем повторите действие.',
   'not-admitted': 'Запрос не дошёл до хранилища. Повторите действие вручную.',
@@ -117,12 +120,27 @@ function ConflictRecovery({ heading, body, onBack }: { heading: string; body: st
   </section>;
 }
 
+function ExpiredSaveDrafts({ drafts }: { drafts: readonly ExpiredSaveDraft[] }) {
+  if (drafts.length === 0) return null;
+  const fields = ({ heading, body }: HeroEdits) => 'Заголовок Hero\n' + heading + '\n\nОсновной текст Hero\n' + body;
+  return <section className="live-conflict" aria-label="Правки после истечения receipt">
+    <p>Копии правок хранятся в этой вкладке. Откройте нужную страницу и перенесите правки вручную.</p>
+    {drafts.map(({ documentId, revisionId, current, applied }, index) =>
+      <details key={index}>
+        <summary>{current.heading || 'Правки Hero'} · {documentId}</summary>
+        <p>Подтверждённая до отправки ревизия · {revisionId}</p>
+        <CopyConflictEdits value={current.heading === applied.heading && current.body === applied.body ? fields(current)
+          : 'Ввод в Inspector\n' + fields(current) + '\n\nПрименённые правки\n' + fields(applied)} />
+      </details>)}
+  </section>;
+}
+
 function StudioEditor({ initial, onBack, controls, onDraftChange, onApply }: {
-  initial: WebPageV01; onBack: () => void; controls: (session: ReturnType<typeof useEventSession>) => ReactNode;
+  initial: WebPageV01; onBack: (edits: HeroEdits) => void; controls: (session: ReturnType<typeof useEventSession>) => ReactNode;
   onDraftChange: (dirty: boolean) => void; onApply: (page: WebPageV01) => void;
 }) {
   const session = useEventSession(initial, { onDraftChange, onApply });
-  return <WebPageEditor session={session} onBack={onBack} storageControls={controls(session)} />;
+  return <WebPageEditor session={session} onBack={() => onBack(session)} storageControls={controls(session)} />;
 }
 
 function Pilot() {
@@ -140,6 +158,7 @@ function Pilot() {
   const appliedPayload = accepted ? JSON.stringify(accepted) : undefined;
   const changed = appliedPayload !== savedPayload;
   const [pending, setPending] = useState<Command | null>(null);
+  const [expiredDrafts, setExpiredDrafts] = useState<readonly ExpiredSaveDraft[]>([]);
   const [recovered, setRecovered] = useState(false);
   const [reauth, setReauth] = useState<'idle' | 'checking' | 'accepted' | 'denied'>('idle');
   const [needsReauth, setNeedsReauth] = useState(false);
@@ -147,11 +166,11 @@ function Pilot() {
   const listRequest = useRef(0);
 
   useEffect(() => {
-    if (!draft && !changed && !pending) return;
+    if (!draft && !changed && !pending && expiredDrafts.length === 0) return;
     const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [draft, changed, pending]);
+  }, [draft, changed, pending, expiredDrafts]);
 
   async function authorize(code: string) {
     if (loginState === 'checking') return;
@@ -204,6 +223,11 @@ function Pilot() {
         } else {
           setStatus('unknown');
         }
+        return;
+      }
+      if (response.kind === 'receipt-expired') {
+        setPending(null);
+        setStatus('receipt-expired');
         return;
       }
       if (response.kind === 'not-admitted') {
@@ -274,10 +298,17 @@ function Pilot() {
     void reopen(locator);
   }
 
-  function back() {
+  function back(edits?: HeroEdits) {
     if (status === 'busy' || reauth === 'checking') return;
     if (pending && !window.confirm('Вернуться без результата проверки receipt? Исход операции останется неизвестен.')) return;
-    if ((draft || changed) && !window.confirm('Вернуться и удалить несохранённые правки?')) return;
+    if (draft || changed) {
+      if (status === 'receipt-expired' && edits && accepted && confirmed) {
+        const { documentId, revisionId } = confirmed;
+        const current = { heading: edits.heading, body: edits.body };
+        const applied = { heading: accepted.hero.heading, body: accepted.hero.body.text };
+        setExpiredDrafts(previous => [...previous, { documentId, revisionId, current, applied }]);
+      } else if (!window.confirm('Вернуться и удалить несохранённые правки?')) return;
+    }
     if (confirmed) setLocatorText(JSON.stringify({ revision: confirmed.revision, documentId: confirmed.documentId }));
     setPending(null); setInitial(null); setAccepted(null); setConfirmed(null); setDraft(false); setSavedPayload(undefined);
     setRecovered(false); setReauth('idle'); setStatus('idle');
@@ -310,11 +341,12 @@ function Pilot() {
     {loginState === 'denied' && <p role="alert">Код недействителен или истёк. Выпустите новый код локально.</p>}
   </StudioDocumentWorkspace>;
   if (!initial) return <StudioDocumentWorkspace actions={<div className="zs-row live-actions">
-    <button className="z-button z-primary" type="button" disabled={locked}
+    <button className="z-button z-primary" type="button" disabled={locked || status === 'receipt-expired'}
       onClick={() => void write(createProject(JSON.stringify(event)))}><Glyph name="plus" />Создать страницу события</button>
     {message}{authNotice}{reconciliation}
   </div>}>
     {reauthorization}
+    <ExpiredSaveDrafts drafts={expiredDrafts} />
     <section className="zs-work live-documents" aria-label="Мои документы" aria-busy={documentList.kind === 'loading'}>
       <header><h2>Мои документы</h2>
       <button className="z-button" type="button" disabled={documentList.kind === 'loading' || locked}
@@ -345,8 +377,10 @@ function Pilot() {
     controls: session => <div className="live-save">
       {message}{authNotice}{reconciliation}
       {status === 'conflict' && <ConflictRecovery heading={session.heading} body={session.body} onBack={back} />}
+      {status === 'receipt-expired' && <button type="button" className="z-button" onClick={() => back(session)}>К моим документам</button>}
+      {confirmed && <ExpiredSaveDrafts drafts={expiredDrafts.filter(item => item.documentId === confirmed.documentId)} />}
       <button type="button" className="z-button z-primary" disabled={!accepted || !confirmed || draft || !changed || locked
-        || status === 'conflict' || status === 'write-rejected'}
+        || status === 'conflict' || status === 'write-rejected' || status === 'receipt-expired'}
         onClick={() => { if (confirmed && appliedPayload) void write(savePage(confirmed.revision, confirmed.documentId, appliedPayload)); }}>
         Сохранить
       </button>

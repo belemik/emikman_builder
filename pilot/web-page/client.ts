@@ -55,6 +55,10 @@ export async function dispatch(token: string, command: Command, status = false):
   const envelope = record(await response.json());
   if (envelope?.scope !== WEB_PAGE_WORKSPACE_HTTP_SCOPE) throw Error('C_SCOPE');
   const result = record(envelope.result);
+  if (result?.kind === 'receipt-expired') {
+    if (status && response.status === 410 && (command.op === CREATE_WEB_PAGE_PROJECT || command.op === SAVE_WEB_PAGE)) return result;
+    throw Error('C_RESULT_UNCONFIRMED');
+  }
   if (result && (response.ok || response.status === 409 || response.status === 422)) return result;
   if (response.status === 400 && envelope.error === 'C_COMMAND') return { kind: 'invalid' };
   if (response.status === 401 && envelope.error === 'C_SESSION') {

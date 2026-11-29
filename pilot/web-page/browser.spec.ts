@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WEB_PAGE_WORKSPACE_HTTP_SCOPE } from '../../server/projects/c-test-web-page-policy';
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test';
 
 type Info = { url: string; credentials: string; state: string; pid: number };
@@ -504,6 +505,151 @@ test('Workspace retains an uncertain Create command through session replacement'
   } finally { await pilot.close(); }
 });
 
+
+test('an expired Create receipt unlocks the owned list without assuming success or repeating Create', async ({ page }) => {
+  const pilot = await expiredPilot();
+  try {
+    await enter(page, pilot.instance);
+    const list = page.getByRole('region', { name: 'Мои документы' });
+    const refresh = list.getByRole('button', { name: 'Обновить список' });
+    const document = list.getByRole('button', { name: 'День открытых мастерских', exact: true });
+    const createButton = page.getByRole('button', { name: 'Создать страницу события' });
+    const status = page.getByTestId('storage-status');
+    const commands: Array<string | null> = [], statusRequests: Array<string | null> = [];
+    page.on('request', request => {
+      if (request.url().endsWith('/commands/create-web-page-project-v1')) commands.push(request.postData());
+      if (request.url().endsWith('/status/create-web-page-project-v1')) statusRequests.push(request.postData());
+    });
+    let committedRevision: string | undefined;
+    await page.route('**/commands/create-web-page-project-v1', async route => {
+      const saved = await route.fetch({ maxRetries: 0 });
+      expect(saved.status()).toBe(200);
+      committedRevision = (await saved.json()).result.receipt.document.revisionId;
+      await route.abort('failed');
+    }, { times: 1 });
+    await expect(list.getByText('У вас пока нет документов.')).toBeVisible();
+    await createButton.click();
+    await expect(status).toContainText('Исход сохранения неизвестен');
+    expect(committedRevision).toBeDefined();
+
+    await pilot.expire();
+    pilot.advanceTo(65_000);
+    const receipt = page.getByRole('button', { name: 'Проверить receipt' });
+    const refused = page.waitForResponse(response => response.url().endsWith('/status/create-web-page-project-v1'));
+    await receipt.click();
+    expect((await refused).status()).toBe(401);
+    await expect(receipt).toBeDisabled();
+
+    await page.getByText('Повторная авторизация', { exact: true }).click();
+    await reauthorize(page, pilot.instance, 'foreignCode');
+    await expect(page.getByText('Сессию для этого Workspace подтвердить не удалось.')).toBeVisible();
+    await expect(refresh).toBeDisabled();
+    await expect(document).toHaveCount(0);
+    await reauthorize(page, pilot.instance, 'ownerCode');
+    await expect(page.getByText('Сессия Workspace обновлена.')).toBeVisible();
+
+    await page.route('**/status/create-web-page-project-v1', route => route.fulfill({ status: 503,
+      json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, result: { kind: 'receipt-expired' } },
+    }), { times: 1 });
+    const temporary = page.waitForResponse(response => response.url().endsWith('/status/create-web-page-project-v1'));
+    await receipt.click();
+    expect((await temporary).status()).toBe(503);
+    await expect(status).toContainText('Исход сохранения неизвестен');
+    await expect(refresh).toBeDisabled();
+    const settled = page.waitForResponse(response => response.url().endsWith('/status/create-web-page-project-v1'));
+    await receipt.click();
+    const expired = await settled;
+    expect(expired.status()).toBe(410);
+    const { result } = await expired.json();
+    expect(result.kind).toBe('receipt-expired');
+    expect(result.receipt).toBeUndefined();
+    expect(result.operationStatus).toBeUndefined();
+    await expect(status).toContainText('Срок проверки receipt истёк. Исход операции не подтверждён.');
+    await expect(receipt).toHaveCount(0);
+    await expect(createButton).toBeDisabled();
+    await refresh.click();
+    await expect(document).toHaveCount(1);
+    await document.press('Enter');
+    await expect(page.getByTestId('pilot-revision')).toHaveText(committedRevision!);
+    await expect(status).toHaveText('Открыта подтверждённая ревизия');
+    expect(commands).toHaveLength(1);
+    expect(statusRequests).toEqual([commands[0], commands[0], commands[0]]);
+  } finally { await pilot.close(); }
+});
+
+for (const concurrentSave of [false, true]) {
+  test('expired Save receipt keeps both forms of draft after ' + (concurrentSave ? 'a rejected write' : 'a commit'), async ({ browser, page }) => {
+    const pilot = await expiredPilot();
+    try {
+      await enter(page, pilot.instance);
+      await create(page);
+      const original = (await page.getByTestId('pilot-revision').textContent())!;
+      let winnerRevision: string | undefined;
+      if (concurrentSave) {
+        const winner = await browser.newPage();
+        const credentials = readFileSync(pilot.instance.info.credentials, 'utf8');
+        process.kill(pilot.instance.info.pid, 'SIGUSR2');
+        await expect.poll(() => readFileSync(pilot.instance.info.credentials, 'utf8') !== credentials).toBe(true);
+        await enter(winner, pilot.instance);
+        await winner.getByRole('region', { name: 'Мои документы' }).getByRole('button', { name: 'День открытых мастерских' }).click();
+        await edit(winner, 'Подтверждённая конкурентная правка');
+        await winner.getByRole('button', { name: 'Сохранить', exact: true }).click();
+        await expect(winner.getByTestId('storage-status')).toHaveText('Сохранено');
+        winnerRevision = (await winner.getByTestId('pilot-revision').textContent())!;
+        await winner.close();
+      }
+      await edit(page, 'Применённый заголовок', 'Применённый текст');
+      const commands: Array<string | null> = [], statusRequests: Array<string | null> = [];
+      page.on('request', request => {
+        if (request.url().endsWith('/commands/save-web-page-v1')) commands.push(request.postData());
+        if (request.url().endsWith('/status/save-web-page-v1')) statusRequests.push(request.postData());
+      });
+      let serverStatus = 0;
+      await page.route('**/commands/save-web-page-v1', async route => {
+        const response = await route.fetch({ maxRetries: 0 });
+        serverStatus = response.status();
+        if (!concurrentSave) winnerRevision = (await response.json()).result.receipt.document.revisionId;
+        await route.abort('failed');
+      }, { times: 1 });
+      const save = page.getByRole('button', { name: 'Сохранить', exact: true });
+      await save.click();
+      const status = page.getByTestId('storage-status');
+      await expect(status).toContainText('Исход сохранения неизвестен');
+      expect(serverStatus).toBe(concurrentSave ? 409 : 200);
+      await page.getByLabel(/^Заголовок/).fill('Неприменённый заголовок');
+      await page.getByLabel(/^Основной текст/).fill('Неприменённый текст');
+      await pilot.expire();
+      pilot.advanceTo(65_000);
+      const check = page.getByRole('button', { name: 'Проверить receipt' });
+      await check.click();
+      await expect(check).toBeDisabled();
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance, 'ownerCode');
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      await check.click();
+      await expect(status).toContainText('Срок проверки receipt истёк. Исход операции не подтверждён.');
+      await expect(page.getByTestId('pilot-revision')).toHaveText(original);
+      await expect(page.getByLabel(/^Заголовок/)).toHaveValue('Неприменённый заголовок');
+      await expect(page.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст');
+      await expect(save).toBeDisabled();
+      await page.getByRole('button', { name: 'К моим документам', exact: true }).click();
+      const recovery = page.getByRole('region', { name: 'Правки после истечения receipt' });
+      await recovery.locator('summary').click();
+      await expect(recovery.getByLabel('Все правки Hero')).toHaveValue(
+        'Ввод в Inspector\nЗаголовок Hero\nНеприменённый заголовок\n\nОсновной текст Hero\nНеприменённый текст' +
+        '\n\nПрименённые правки\nЗаголовок Hero\nПрименённый заголовок\n\nОсновной текст Hero\nПрименённый текст',
+      );
+      const list = page.getByRole('region', { name: 'Мои документы' });
+      await list.getByRole('button', { name: 'Обновить список' }).click();
+      await list.getByRole('button', { name: concurrentSave ? 'Подтверждённая конкурентная правка' : 'Применённый заголовок', exact: true }).click();
+      await expect(page.getByTestId('pilot-revision')).toHaveText(winnerRevision!);
+      await expect(recovery).toBeVisible();
+      await expect(save).toBeDisabled();
+      expect(commands).toHaveLength(1);
+      expect(statusRequests).toEqual([commands[0], commands[0]]);
+    } finally { await pilot.close(); }
+  });
+}
 
 test('document discovery exposes bounded loading and error states and supports safe retry', async ({ page }) => {
   const children: Instance[] = [];
