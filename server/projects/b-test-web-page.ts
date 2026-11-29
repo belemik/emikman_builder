@@ -5,11 +5,18 @@ import { TextDecoder } from 'node:util';
 import { text, type BRow } from './b-test-ledger';
 import type { WebPageDocumentHead } from '../../src/projects/web-page-repository.dto';
 import type { createServerIdIssuer } from './server-identities';
-import { CREATE_WEB_PAGE_PROJECT, SAVE_WEB_PAGE } from '../../src/projects/web-page-repository.dto';
+import { CREATE_WEB_PAGE_PROJECT, SAVE_WEB_PAGE, SAVE_COMPONENT_PAGE, isWebPageSave } from '../../src/projects/web-page-repository.dto';
 import { WEB_PAGE_VERSION } from '../../src/web-page/contract';
+import { validateComponentPage } from '../../src/web-page/component-page';
+import { COMPONENT_PAGE_CONTEXT } from '../../src/web-page/component-page-pins';
 import { validateWebPage } from '../../src/web-page/validate';
 
-export type BWebPageProfile = true | 'workspace-v1';
+import { SITE_WRITE } from '../../src/projects/site-manifest.dto';
+
+const SITE_STORE_PROFILE = 'zarya.p04.b.store.web-page-site.test/v4';
+const COMPONENTS_STORE_PROFILE = 'zarya.p04.b.store.web-page-components.test/v5';
+export type BWebPageProfile = true | 'workspace-v1' | 'site-v1' | 'site-components-v1';
+export const isSiteProfile = (mode: unknown) => mode === 'site-v1' || mode === 'site-components-v1';
 const WORKSPACE_STORE_PROFILE = 'zarya.p04.b.store.web-page-workspace.test/v3';
 export const WEB_PAGE_STORE_PROFILE = 'zarya.p04.b.store.web-page.test/v2';
 export const sha256 = (input: Uint8Array) => createHash('sha256').update(input).digest('hex');
@@ -20,7 +27,7 @@ export const WEB_PAGE_CONTEXT = Object.freeze({
   assetCatalog: '7331bd98845507da5c83436a8204c48794b26e68de9c12f82a4fec0f58ddd809',
 });
 
-export function verifyWebPageContext(): void {
+export function verifyWebPageContext(components = false): void {
   const files = [
     ['../../src/web-page/contract.ts', '4c165c951a743333aece89df9b99323f0430135561ee21fc5997d63bd80046a2'],
     ['../../src/web-page/validate.ts', WEB_PAGE_CONTEXT.validator],
@@ -32,9 +39,18 @@ export function verifyWebPageContext(): void {
   for (const [path, digest] of files) {
     if (sha256(readFileSync(new URL(path, import.meta.url))) !== digest) throw Error('B_WEB_PAGE_CONTEXT');
   }
+  if (!components) return;
+  const readComponentSource = (file: string) =>
+    readFileSync(new URL('../../src/web-page/' + file, import.meta.url));
+  if (sha256(readComponentSource('component-page.ts')) !== COMPONENT_PAGE_CONTEXT.validator
+    || sha256(Buffer.concat(['WebPageRenderer.tsx', 'PageSections.tsx', 'web-page.css', 'web-page-content.css'].map(readComponentSource)))
+      !== COMPONENT_PAGE_CONTEXT.renderer
+    || COMPONENT_PAGE_CONTEXT.assetCatalog !== WEB_PAGE_CONTEXT.assetCatalog) throw Error('B_WEB_PAGE_CONTEXT');
 }
 
 export function isWebPageStore(version: unknown, profile: unknown, mode: BWebPageProfile): boolean {
+  if (mode === 'site-components-v1') return version === 5 && profile === COMPONENTS_STORE_PROFILE;
+  if (mode === 'site-v1') return version === 4 && profile === SITE_STORE_PROFILE;
   return mode === 'workspace-v1'
     ? version === 3 && profile === WORKSPACE_STORE_PROFILE
     : version === 2 && profile === WEB_PAGE_STORE_PROFILE;
@@ -43,16 +59,21 @@ export function isWebPageStore(version: unknown, profile: unknown, mode: BWebPag
 export function webPageSchema(v1: string, mode: BWebPageProfile): string {
   const operationCheck = "operation IN('create-project','update-metadata','create-revision','restore-project','soft-delete-project')";
   if (!v1.includes(operationCheck)) throw Error('B_WEB_SCHEMA_BASE');
-  const ops = mode === 'workspace-v1' ? [SAVE_WEB_PAGE, CREATE_WEB_PAGE_PROJECT] : [SAVE_WEB_PAGE];
-  const profile = mode === 'workspace-v1' ? WORKSPACE_STORE_PROFILE : WEB_PAGE_STORE_PROFILE;
-  const web = readFileSync(new URL('./b-test-web-page-schema.sql', import.meta.url), 'utf8');
+  const ops: string[] = mode === true ? [SAVE_WEB_PAGE] : [SAVE_WEB_PAGE, CREATE_WEB_PAGE_PROJECT];
+  if (isSiteProfile(mode)) ops.push(SITE_WRITE);
+  if (mode === 'site-components-v1') ops.push(SAVE_COMPONENT_PAGE);
+  const profile = mode === 'site-components-v1' ? COMPONENTS_STORE_PROFILE : mode === 'site-v1' ? SITE_STORE_PROFILE : mode === 'workspace-v1' ? WORKSPACE_STORE_PROFILE : WEB_PAGE_STORE_PROFILE;
+  const v2 = readFileSync(new URL('./b-test-web-page-schema.sql', import.meta.url), 'utf8');
+  const web = mode === 'site-components-v1' ? v2.replace("CHECK(contract='0.1')", "CHECK(contract IN('0.1','0.2'))") : v2;
+  if (mode === 'site-components-v1' && web === v2) throw Error('B_WEB_SCHEMA_CONTRACT');
+  const version = mode === 'site-components-v1' ? 5 : mode === 'site-v1' ? 4 : mode === 'workspace-v1' ? 3 : 2;
   return v1.replaceAll('zarya.p04.b.store.test/v1', profile)
     .replace(operationCheck, operationCheck.slice(0, -1) + ops.map(op => ",'" + op + "'").join('') + ')')
-    + (mode === 'workspace-v1' ? web.replace('PRAGMA user_version=2;', 'PRAGMA user_version=3;') : web);
+    + web.replace('PRAGMA user_version=2;', 'PRAGMA user_version=' + version + ';');
 }
 
 export class BTestWebPageRecords {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: DatabaseSync, private readonly components = false) {}
 
 
   private descriptor(row: BRow): WebPageDocumentHead {
@@ -60,20 +81,22 @@ export class BTestWebPageRecords {
       contract: text(row, 'contract'), validator: text(row, 'validator'),
       renderer: text(row, 'renderer'), assetCatalog: text(row, 'asset_catalog'),
     };
-    if (fields.contract !== WEB_PAGE_CONTEXT.contract || fields.validator !== WEB_PAGE_CONTEXT.validator
-      || fields.renderer !== WEB_PAGE_CONTEXT.renderer || fields.assetCatalog !== WEB_PAGE_CONTEXT.assetCatalog) {
+    const context = this.components && fields.contract === COMPONENT_PAGE_CONTEXT.contract ? COMPONENT_PAGE_CONTEXT : WEB_PAGE_CONTEXT;
+    if (fields.contract !== context.contract || fields.validator !== context.validator
+      || fields.renderer !== context.renderer || fields.assetCatalog !== context.assetCatalog) {
       throw Error('B_WEB_PAGE_PIN');
     }
     return {
       workId: text(row, 'work_id'), documentId: text(row, 'document_id'), revisionId: text(row, 'id'),
-      sha256: text(row, 'sha256'), ...WEB_PAGE_CONTEXT,
+      sha256: text(row, 'sha256'), ...context,
     };
   }
 
   private checkedPayload(row: BRow) {
     const payload = row.payload;
     if (!(payload instanceof Uint8Array) || sha256(payload) !== row.sha256) throw Error('B_WEB_PAGE_PAYLOAD');
-    const page = validateWebPage(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(payload));
+    const validate = this.components && row.contract === '0.2' ? validateComponentPage : validateWebPage;
+    const page = validate(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(payload));
     if (!page.valid) throw Error('B_WEB_PAGE_PAYLOAD');
     return { payload, page: page.value };
   }
@@ -126,12 +149,14 @@ export class BTestWebPageRecords {
   }
 
   append(account: string, project: string, snapshot: string, documentId: string | null, payload: Uint8Array,
-    heads: readonly WebPageDocumentHead[], ids: ReturnType<typeof createServerIdIssuer>): WebPageDocumentHead {
+    heads: readonly WebPageDocumentHead[], ids: ReturnType<typeof createServerIdIssuer>, contract: WebPageDocumentHead['contract']): WebPageDocumentHead {
     const previous = heads.find(head => head.documentId === documentId);
     if (documentId !== null && !previous) throw Error('B_WEB_PAGE_DOCUMENT_SCOPE');
+    const context = this.components && contract === '0.2' ? COMPONENT_PAGE_CONTEXT : WEB_PAGE_CONTEXT;
+    if (context.contract !== contract) throw Error('B_WEB_PAGE_PIN');
     const head = {
       workId: previous?.workId ?? ids.next('work'), documentId: previous?.documentId ?? ids.next('document'),
-      revisionId: ids.next('document-revision'), sha256: sha256(payload), ...WEB_PAGE_CONTEXT,
+      revisionId: ids.next('document-revision'), sha256: sha256(payload), ...context,
     };
     if (!previous) this.db.prepare('INSERT INTO web_documents VALUES(?,?,?,?)')
       .run(account, project, head.documentId, head.workId);
@@ -158,9 +183,10 @@ export class BTestWebPageRecords {
       const genesis = row.operation === CREATE_WEB_PAGE_PROJECT;
       if (row.id !== row.included || (genesis
         ? row.previous_snapshot !== null || row.parent_id !== null
-        : row.operation !== SAVE_WEB_PAGE || row.previous_snapshot === null)) {
+        : !isWebPageSave(row.operation) || row.previous_snapshot === null)) {
         throw Error('B_WEB_PAGE_LINEAGE');
       }
+      if ((row.operation === SAVE_COMPONENT_PAGE) !== (row.contract === '0.2')) throw Error('B_WEB_PAGE_LINEAGE');
       if (genesis) continue;
       const prior = this.db.prepare(`SELECT document_revision_id FROM web_snapshot_heads
         WHERE project_revision_id=? AND document_id=?`).get(text(row, 'previous_snapshot'), text(row, 'document_id'));

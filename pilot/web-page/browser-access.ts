@@ -14,19 +14,27 @@ export function createBrowserAccess(sessions: CTestSessions, now = Date.now) {
     codes.set(code, { account, expires: now() + ttl });
     return code;
   }
+  function grant(account: string, devPassword = false): string | null {
+    for (const [handle, token] of handles) if (!sessions.get(token)) handles.delete(handle);
+    if (handles.size >= 64) return null;
+    const token = devPassword ? sessions.issueDevOwner() : sessions.issue(account, ttl);
+    const handle = opaque('zb_');
+    handles.set(handle, token);
+    return handle;
+  }
   return {
     issue,
     claim(code: string): string | null {
-      const grant = codes.get(code);
-      if (!grant) return null;
+      const saved = codes.get(code);
+      if (!saved) return null;
       codes.delete(code);
-      if (now() >= grant.expires) return null;
-      for (const [handle, token] of handles) if (!sessions.get(token)) handles.delete(handle);
-      if (handles.size >= 64) return null;
-      const token = sessions.issue(grant.account, ttl);
-      const handle = opaque('zb_');
-      handles.set(handle, token);
-      return handle;
+      return now() >= saved.expires ? null : grant(saved.account);
+    },
+    grantOwner: () => grant('a'.repeat(32), true),
+    revoke(handle: string): void {
+      const token = handles.get(handle);
+      if (token) sessions.revoke(token);
+      handles.delete(handle);
     },
     resolve(handle: string): string | null {
       const token = handles.get(handle);

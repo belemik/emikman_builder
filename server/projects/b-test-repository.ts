@@ -8,19 +8,24 @@ import type {TestPrincipalBoundary,TestResourceReference} from './verified-princ
 import {assertBTestVolume,createBTestFile,type BVolume} from './b-test-volume';
 import {BTestLedger,text,number,type BRow} from './b-test-ledger';
 import {
- CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, WEB_PAGE_DOCUMENT_LIMIT,
+ CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, SAVE_COMPONENT_PAGE, isWebPageSave, WEB_PAGE_DOCUMENT_LIMIT, COMPONENT_PAGE_MANIFEST_PROFILE,
  WEB_PAGE_MANIFEST_PROFILE, isWebPageOperation, isWebPageWorkspaceOperation, type WebPageDocumentHead, type WebPageDocumentSummary,
 } from '../../src/projects/web-page-repository.dto';
-import { BTestWebPageRecords, isWebPageStore, verifyWebPageContext, webPageSchema, type BWebPageProfile } from './b-test-web-page';
+import { parseSiteMetadata, pinSite, SITE_PROJECT_PROFILE, SITE_READ, SITE_WRITE, type PersistedSite } from '../../src/projects/site-manifest.dto';
+import { validateWebPage } from '../../src/web-page/validate';
+import { parseSiteShell, SHELL_WRITE, siteShellTargets, type SiteShell } from '../../src/projects/site-shell.dto';
+import { bindSiteRevision, carrySite, siteFromRevision } from './b-test-site-manifest';
+import { BTestWebPageRecords, isSiteProfile, isWebPageStore, verifyWebPageContext, webPageSchema, type BWebPageProfile } from './b-test-web-page';
 
 type BReceipt = CommitReceipt | (Omit<CommitReceipt,'operation'> & {
-  readonly operation: typeof SAVE_WEB_PAGE | typeof CREATE_WEB_PAGE_PROJECT;
+  readonly operation: typeof SAVE_WEB_PAGE | typeof SAVE_COMPONENT_PAGE | typeof CREATE_WEB_PAGE_PROJECT;
   readonly document: WebPageDocumentHead;
-});
-type BManifest = CanonicalProjectManifestV1 | (Omit<CanonicalProjectManifestV1,'canonicalizationProfile'|'content'> & {
-  readonly canonicalizationProfile: typeof WEB_PAGE_MANIFEST_PROFILE;
+}) | (Omit<CommitReceipt,'operation'> & { readonly operation: typeof SITE_WRITE; readonly site: PersistedSite })
+ | (Omit<CommitReceipt,'operation'> & { readonly operation: typeof SHELL_WRITE; readonly shell: SiteShell });
+type BManifest = (CanonicalProjectManifestV1 | (Omit<CanonicalProjectManifestV1,'canonicalizationProfile'|'content'> & {
+  readonly canonicalizationProfile: typeof WEB_PAGE_MANIFEST_PROFILE | typeof COMPONENT_PAGE_MANIFEST_PROFILE;
   readonly content: Omit<CanonicalProjectManifestV1['content'],'documentHeads'> & {readonly documentHeads: readonly WebPageDocumentHead[]};
-});
+})) & { readonly site?: PersistedSite; readonly shell?: SiteShell; readonly shellWrite?: true };
 
 export const B_TEST_PROFILE='zarya.p04.b.store.test/v1';
 export const B_FINGERPRINT_PROFILE='zarya.p04.b.command.test/v1';
@@ -29,6 +34,7 @@ const boundary={scope:'B_TEST_ONLY',productionAuthority:'NOT_GRANTED',persistenc
 export type BResult=typeof boundary&({kind:'committed';receipt:BReceipt;operationId:string;operationStatus:'COMMITTED'}|
  {kind:'denied'|'invalid'|'unavailable'|'unknown-outcome'|'receipt-expired'}|{kind:'conflict';reason:'EXPECTED_REVISION_MISMATCH'|'IDEMPOTENCY_KEY_REUSED'}|
  {kind:'project';project:ProjectMetadataSnapshot;recoveryState:string}|{kind:'project-page';projects:readonly ProjectMetadataSnapshot[];nextCursor:null;recoveryState:string}|
+ {kind:'site-manifest';projectRevision:ProjectRevisionReferenceDTO;site:PersistedSite|null;shell?:SiteShell}|
  {kind:'web-page-list';documents:readonly WebPageDocumentSummary[];truncated:boolean}|
  {kind:'web-page';projectRevision:ProjectRevisionReferenceDTO;document:WebPageDocumentHead & {payload:Uint8Array};recoveryState:string}|
  {kind:'revision';revision:ProjectRevisionView;recoveryState:string}|{kind:'revision-page';revisions:readonly ProjectRevisionView[];nextCursor:null;recoveryState:string});
@@ -46,6 +52,9 @@ function fingerprint(accountId:string,operation:string,scopeProject:string,reque
  return createHash('sha256').update(B_FINGERPRINT_PROFILE).update(Buffer.from([0])).update(j.canonicalText).digest('hex');
 }
 function time(clock:()=>number):number {const t=clock();if(!Number.isSafeInteger(t)||t<0||t>Number.MAX_SAFE_INTEGER-limits.receiptWindowMs)throw Error('B_CLOCK');return t;}
+// v4's revision CHECK already admits site metadata changes. The shell command
+// remains distinct in the canonical envelope, intent ledger, receipt and audit.
+const revisionOperation = (op: string) => op === SHELL_WRITE ? SITE_WRITE : op;
 const accountScoped = (op: BOperation) => op==='create-project'||op==='list-projects'||op===CREATE_WEB_PAGE_PROJECT||op===LIST_WEB_PAGE_DOCUMENTS;
 export class BTestRepository {
  readonly database:DatabaseSync;#ids=createServerIdIssuer();
@@ -53,11 +62,11 @@ export class BTestRepository {
  constructor(readonly volume:BVolume,readonly ledger:BTestLedger,private readonly auth:TestPrincipalBoundary,private readonly clock:()=>number,private readonly fault?:(stage:BFault)=>void,
    private readonly options: { readonly webPageProfile?: BWebPageProfile; readonly onSqliteContention?: (code: BSqliteContention) => void } = {}) {
   assertBTestVolume(volume);if(volume.role!=='main'||volume.directory===ledger.volume.directory)throw Error('B_MAIN_ROLE');
-  if(options.webPageProfile)verifyWebPageContext();
+  if(options.webPageProfile)verifyWebPageContext(options.webPageProfile === 'site-components-v1');
   const fresh=!existsSync(volume.databasePath),meta=ledger.meta();
   if(fresh&&text(meta,'path')!=='')throw Error('B_MISSING_BOUND_DATABASE');if(fresh)createBTestFile(volume);
   this.database=new DatabaseSync(volume.databasePath,{enableForeignKeyConstraints:true});
-  this.webPages=options.webPageProfile?new BTestWebPageRecords(this.database):null;
+  this.webPages=options.webPageProfile?new BTestWebPageRecords(this.database, options.webPageProfile === 'site-components-v1'):null;
   try {
    this.database.exec('PRAGMA busy_timeout=600;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;');
    ledger.locked(()=>{
@@ -81,18 +90,22 @@ export class BTestRepository {
   const nullable=(k:string)=>r[k]===null?null:text(r,k),pid=nullable('product_id'),pv=nullable('product_version');if((pid===null)!==(pv===null))throw Error('B_PRODUCT');
   const m:CanonicalProjectManifestV1={modelId:'zarya.project-envelope',modelVersion:'1.0.0',canonicalizationProfile:'zarya.project-manifest.jcs/v1',projectId:text(r,'project_id'),revision:{id:text(r,'id'),parentId:nullable('parent_id'),restoreOf:nullable('restore_id'),sequence:number(r,'sequence'),createdAt:text(r,'created_at'),actorRef:text(r,'actor')},content:{metadata:{name:text(r,'name'),description:text(r,'description'),defaultProjectType:pid===null||pv===null?null:{id:pid,definitionVersion:pv}},permittedSourceRefs:[],designDefaultsRef:null,works:[],documentHeads:[]}};
   const heads=this.webPages?.heads(text(r,'account'),m.projectId,m.revision.id)??[];
-  const manifest=this.withDocumentHeads(m,heads);
+  const canonical=text(r,'canonical');
+  const site=isSiteProfile(this.options.webPageProfile)?siteFromRevision(canonical,m.projectId,heads):undefined;
+  const manifest={...this.withDocumentHeads(m,heads),...site};
   const hash=this.integrity(manifest);if(hash.kind!=='manifest-integrity'||hash.canonicalText!==r.canonical||hash.integrity.value!==r.digest||m.revision.actorRef!==r.account)throw Error('B_MANIFEST');return manifest;
  }
  private withDocumentHeads(manifest:CanonicalProjectManifestV1,heads:readonly WebPageDocumentHead[]):BManifest {
-  return heads.length===0 ? manifest : {...manifest,canonicalizationProfile:WEB_PAGE_MANIFEST_PROFILE,
+  return heads.length===0 ? manifest : {...manifest,canonicalizationProfile:heads.some(head=>head.contract==='0.2')?COMPONENT_PAGE_MANIFEST_PROFILE:WEB_PAGE_MANIFEST_PROFILE,
     content:{...manifest.content,documentHeads:heads}};
  }
  private integrity(manifest:BManifest) {
-  return manifest.canonicalizationProfile===WEB_PAGE_MANIFEST_PROFILE
-    ? computeWebPageManifestIntegrity(manifest) : computeManifestIntegrity(manifest);
+  const {site,shell,shellWrite,...project}=manifest;
+  const base=project.canonicalizationProfile!=='zarya.project-manifest.jcs/v1'
+    ? computeWebPageManifestIntegrity(project,project.canonicalizationProfile) : computeManifestIntegrity(project);
+  return site&&base.kind==='manifest-integrity'?bindSiteRevision(base.canonicalText,site,shell,shellWrite):base;
  }
- private ref(r:BRow):ProjectRevisionReferenceDTO {const manifest=this.manifest(r);return {kind:'project',id:text(r,'id'),projectId:text(r,'project_id'),integrity:{algorithm:'sha256',encoding:'hex-lower',byteDomain:manifest.canonicalizationProfile,value:text(r,'digest')}};}
+ private ref(r:BRow):ProjectRevisionReferenceDTO {const manifest=this.manifest(r);return {kind:'project',id:text(r,'id'),projectId:text(r,'project_id'),integrity:{algorithm:'sha256',encoding:'hex-lower',byteDomain:manifest.site?SITE_PROJECT_PROFILE:manifest.canonicalizationProfile,value:text(r,'digest')}};}
  private matches(v:ProjectRevisionReferenceDTO,r:BRow):boolean {const b=this.ref(r);return v.id===b.id&&v.projectId===b.projectId&&v.integrity.algorithm===b.integrity.algorithm&&v.integrity.encoding===b.integrity.encoding&&v.integrity.byteDomain===b.integrity.byteDomain&&v.integrity.value===b.integrity.value;}
  private meta(r:BRow):ProjectMetadataDTO {const m=this.manifest(r).content.metadata;return {name:m.name,description:m.description,defaultProductRef:m.defaultProjectType};}
  private view(r:BRow):ProjectRevisionView {return {revision:this.ref(r),metadata:this.meta(r),parentRevisionId:r.parent_id===null?null:text(r,'parent_id'),restoredFromRevisionId:r.restore_id===null?null:text(r,'restore_id'),sequence:number(r,'sequence'),createdAt:text(r,'created_at')};}
@@ -100,23 +113,29 @@ export class BTestRepository {
  private refs(op:BOperation,d:RequestRecord,replay?:BRow):TestResourceReference[] {
   const list:TestResourceReference[]=[];const project=accountScoped(op)?null:str(d.projectId);
   if(project!==null)list.push({kind:'project',id:project,projectId:null});
-  if(op==='read-revision'||op===READ_WEB_PAGE||op==='restore-project')list.push({kind:'revision',id:expected(op==='restore-project'?d.sourceRevision:d.revision).id,projectId:project});
+  if(op==='read-revision'||op===READ_WEB_PAGE||op===SITE_READ||op==='restore-project')list.push({kind:'revision',id:expected(op==='restore-project'?d.sourceRevision:d.revision).id,projectId:project});
   if(replay)list.push({kind:'receipt',id:text(replay,'id'),projectId:project});return list;
  }
  private authorize(principal:unknown,op:BOperation,d:RequestRecord,replay?:BRow):string|null {const r=this.auth.authorize(principal,op,this.refs(op,d,replay),replay?'replay':'dispatch');return r.kind==='test-authorized'?r.accountId:null;}
  private committed(r:BRow,replayed:boolean):BResult {
   const revision=this.revisionRow(text(r,'account'),text(r,'project_id'),text(r,'revision_id'));if(!revision)throw Error('B_RECEIPT_REVISION');
-  const op=r.operation;if(op!=='create-project'&&op!=='update-metadata'&&op!=='create-revision'&&op!=='restore-project'&&op!=='soft-delete-project'&&op!==SAVE_WEB_PAGE&&op!==CREATE_WEB_PAGE_PROJECT)throw Error('B_OPERATION');
+  const op=r.operation;if(op!=='create-project'&&op!=='update-metadata'&&op!=='create-revision'&&op!=='restore-project'&&op!=='soft-delete-project'&&!isWebPageSave(op)&&op!==CREATE_WEB_PAGE_PROJECT&&op!==SITE_WRITE&&op!==SHELL_WRITE)throw Error('B_OPERATION');
   const status=this.database.prepare('SELECT * FROM operation_status WHERE op_id=? AND account=?').get(text(r,'op_id'),text(r,'account'));
   const audit=this.database.prepare('SELECT * FROM audit WHERE op_id=? AND account=?').get(text(r,'op_id'),text(r,'account'));
-  if(!status||!audit||status.receipt_id!==r.id||status.fingerprint!==r.fingerprint||status.state!=='COMMITTED'||audit.project_id!==r.project_id||audit.revision_id!==r.revision_id||audit.operation!==op||revision.operation!==op)throw Error('B_RECEIPT_LINK');
+  if(!status||!audit||status.receipt_id!==r.id||status.fingerprint!==r.fingerprint||status.state!=='COMMITTED'||audit.project_id!==r.project_id||audit.revision_id!==r.revision_id||audit.operation!==op||revision.operation!==revisionOperation(op)||Boolean(this.manifest(revision).shellWrite)!==(op===SHELL_WRITE))throw Error('B_RECEIPT_LINK');
   const v=this.view(revision);
   const common={projectId:text(r,'project_id'),revision:v.revision,parentRevisionId:v.parentRevisionId,
     restoredFromRevisionId:v.restoredFromRevisionId,idempotencyKey:text(r,'key'),replayed};
   let receipt:BReceipt;
-  if(op===SAVE_WEB_PAGE||op===CREATE_WEB_PAGE_PROJECT) {
+  if(isWebPageSave(op)||op===CREATE_WEB_PAGE_PROJECT) {
    if(!this.webPages)throw Error('B_WEB_PROFILE');
    receipt={...common,operation:op,document:this.webPages.receiptHead(text(r,'account'),common.projectId,v.revision.id)};
+  }else if(op===SHELL_WRITE){
+   const shell=this.manifest(revision).shell;if(!shell)throw Error('B_SHELL_RECEIPT');
+   receipt={...common,operation:op,shell};
+  }else if(op===SITE_WRITE){
+   const site=this.manifest(revision).site;if(!site)throw Error('B_SITE_RECEIPT');
+   receipt={...common,operation:op,site};
   }else receipt={...common,operation:op};
   return {...boundary,kind:'committed',operationId:text(r,'op_id'),operationStatus:'COMMITTED',receipt};
  }
@@ -155,12 +174,14 @@ export class BTestRepository {
  private runOwned(principal:unknown,handle:object,statusOnly:boolean):BResult {
   const snap=this.webPages?inspectWebPageRepositoryCandidate(handle):inspectTestCandidate(handle);if(!snap)return fail('invalid');const d=snap.data,op=snap.operation;
   if(isWebPageOperation(op)&&!this.webPages)return fail('invalid');
-  if(isWebPageWorkspaceOperation(op)&&this.options.webPageProfile!=='workspace-v1')return fail('invalid');
+  if(op===SAVE_COMPONENT_PAGE&&this.options.webPageProfile!=='site-components-v1')return fail('invalid');
+  if(isWebPageWorkspaceOperation(op)&&this.options.webPageProfile!=='workspace-v1'&&!isSiteProfile(this.options.webPageProfile))return fail('invalid');
+  if((op===SITE_READ||op===SITE_WRITE||op===SHELL_WRITE)&&!isSiteProfile(this.options.webPageProfile))return fail('invalid');
   let account:string|null=null,scope='',key='',fp='',opId='';
   try {
    account=this.authorize(principal,op,d);if(!account)return fail('denied');
    scope=accountScoped(op)?'':str(d.projectId);
-   const read=['read-project','list-projects','list-revisions','read-revision',READ_WEB_PAGE,LIST_WEB_PAGE_DOCUMENTS].includes(op);
+   const read=['read-project','list-projects','list-revisions','read-revision',READ_WEB_PAGE,LIST_WEB_PAGE_DOCUMENTS,SITE_READ].includes(op);
    if(read)return statusOnly?fail('invalid'):this.ledger.locked(()=>this.read(principal,account!,op,d));
    key=str(d.idempotencyKey);fp=fingerprint(account,op,scope,d,snap.decoderProfile);this.fault?.('after-snapshot');
    const early=this.ledger.locked<BResult|null>(()=>{
@@ -191,7 +212,8 @@ export class BTestRepository {
   if(text(this.ledger.meta(),'mode')!=='ACTIVE')return fail('unknown-outcome');
   if(time(this.clock)>=number(i,'expires_ms')) {
    // Report the deadline of the matched intent without reporting its outcome.
-   const workspaceReceipt=statusOnly&&this.options.webPageProfile==='workspace-v1'&&(op===CREATE_WEB_PAGE_PROJECT||op===SAVE_WEB_PAGE);
+   const workspace=this.options.webPageProfile==='workspace-v1'||isSiteProfile(this.options.webPageProfile);
+   const workspaceReceipt=statusOnly&&workspace&&(op===CREATE_WEB_PAGE_PROJECT||isWebPageSave(op));
    return fail(workspaceReceipt?'receipt-expired':'unknown-outcome');
   }
   if(i.state==='REJECTED')return i.reason==='EXPECTED_REVISION_MISMATCH'?conflict('EXPECTED_REVISION_MISMATCH'):fail('invalid');
@@ -220,18 +242,35 @@ export class BTestRepository {
    this.database.prepare('INSERT INTO projects VALUES(?,?,?,?)').run(account,projectId,id,'active');
    this.fault?.('after-web-project');
   }
-  if(op===SAVE_WEB_PAGE||atomicCreate) {
+  if(isWebPageSave(op)||atomicCreate) {
    if(!this.webPages||(!head&&!atomicCreate))return fail('invalid');
    const documentId=atomicCreate||d.documentId===null?null:str(d.documentId);
-   if(documentId!==null&&!heads.some(item=>item.documentId===documentId))return fail('denied');
-   const saved=this.webPages.append(account,projectId,id,documentId,Buffer.from(str(d.payload),'utf8'),heads,this.#ids);
+   const previousDocument=heads.find(item=>item.documentId===documentId);
+   if(documentId!==null&&!previousDocument)return fail('denied');
+   if(op===SAVE_WEB_PAGE&&previousDocument?.contract==='0.2')return fail('invalid');
+   const saved=this.webPages.append(account,projectId,id,documentId,Buffer.from(str(d.payload),'utf8'),heads,this.#ids,op===SAVE_COMPONENT_PAGE?'0.2':'0.1');
    this.fault?.('after-web-page-payload');
    heads=heads.filter(item=>item.documentId!==saved.documentId).concat(saved)
      .sort((a,b)=>a.documentId<b.documentId?-1:a.documentId>b.documentId?1:0);
   }
-  const hash=this.integrity(this.withDocumentHeads(manifest,heads));if(hash.kind!=='manifest-integrity')return fail('invalid');const rev=manifest.revision,lifecycle=op==='soft-delete-project'?'soft-deleted':'active';
+  const previous=inherited&&isSiteProfile(this.options.webPageProfile)?this.manifest(inherited):undefined;
+  const previousSite=previous?.site;
+  let site:PersistedSite|null=null;
+  if(op===SITE_WRITE){
+   const input=parseSiteMetadata(d.manifest,projectId);
+   if(!input||(site=pinSite(input,heads))===null)return fail('invalid');
+  }else if(previousSite){
+   const appended=op===SAVE_WEB_PAGE&&d.documentId===null?validateWebPage(d.payload):null;
+   const title=appended?.valid?appended.value.hero.heading:undefined;
+   site=carrySite(previousSite,heads,title);
+   if(!site)return fail('invalid');
+  }
+  const shell=op===SHELL_WRITE?parseSiteShell(d.shell):previous?.shell;
+  if((op===SHELL_WRITE&&!shell)||(shell&&(!site||!siteShellTargets(shell,heads))))return fail('invalid');
+  const hash=this.integrity({...this.withDocumentHeads(manifest,heads),...(site?{site}:{}),
+   ...(shell?{shell}:{}),...(op===SHELL_WRITE?{shellWrite:true as const}:{})});if(hash.kind!=='manifest-integrity')return fail('invalid');const rev=manifest.revision,lifecycle=op==='soft-delete-project'?'soft-deleted':'active';
   if(!head&&!atomicCreate)this.database.prepare('INSERT INTO projects VALUES(?,?,?,?)').run(account,projectId,id,lifecycle);
-  this.database.prepare('INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,account,projectId,rev.parentId,rev.restoreOf,rev.sequence,rev.createdAt,account,m.name,m.description,m.defaultProductRef?.id??null,m.defaultProductRef?.definitionVersion??null,lifecycle,op,hash.canonicalText,hash.integrity.value);this.webPages?.saveHeads(account,projectId,id,heads);this.fault?.('after-revision');
+  this.database.prepare('INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,account,projectId,rev.parentId,rev.restoreOf,rev.sequence,rev.createdAt,account,m.name,m.description,m.defaultProductRef?.id??null,m.defaultProductRef?.definitionVersion??null,lifecycle,revisionOperation(op),hash.canonicalText,hash.integrity.value);this.webPages?.saveHeads(account,projectId,id,heads);this.fault?.('after-revision');
   if(head&&this.database.prepare('UPDATE projects SET head=?,lifecycle=? WHERE account=? AND id=? AND head=?').run(id,lifecycle,account,projectId,text(head,'id')).changes!==1)throw Error('B_CAS');this.fault?.('after-head');
   this.database.prepare('INSERT INTO receipts(account,scope_project,operation,key,project_id,revision_id,fingerprint,id,op_id,generation,expires_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(account,scope,op,key,projectId,id,text(intent,'fingerprint'),receiptId,opId,number(intent,'generation'),number(intent,'expires_ms'));this.fault?.('after-receipt');
   this.database.prepare("INSERT INTO operation_status VALUES(?,?,?,?,'COMMITTED')").run(opId,account,receiptId,text(intent,'fingerprint'));this.fault?.('after-status');
@@ -257,6 +296,11 @@ export class BTestRepository {
   if(op==='list-revisions'){if(d.cursor!==null)return fail('invalid');return {...boundary,kind:'revision-page',revisions:this.database.prepare('SELECT * FROM revisions WHERE account=? AND project_id=? ORDER BY sequence').all(account,project).map(r=>this.view(r)),nextCursor:null,recoveryState};}
   const ref=expected(d.revision),r=this.revisionRow(account,project,ref.id);
   if(!r||!this.matches(ref,r))return fail('denied');
+  if(op===SITE_READ){
+   if(head.lifecycle!=='active'||r.lifecycle!=='active'||recoveryState!=='ACTIVE')return fail('denied');
+   const current=this.manifest(r);
+   return {...boundary,kind:'site-manifest',projectRevision:this.ref(r),site:current.site??null,...(current.shell?{shell:current.shell}:{})};
+  }
   if(op===READ_WEB_PAGE) {
    if(head.lifecycle!=='active'||r.lifecycle!=='active')return fail('denied');
    const document=this.webPages?.read(account,project,ref.id,str(d.documentId));
@@ -276,7 +320,7 @@ export async function restoreBTestSnapshot(snapshot:BVolume,target:BVolume,ledge
  const source=new DatabaseSync(snapshot.databasePath,{readOnly:true});
  try {
   const version=source.prepare('PRAGMA user_version').get()?.user_version, profile=source.prepare('SELECT profile FROM store_profile').get()?.profile;
-  if(!(version===1&&profile===B_TEST_PROFILE||isWebPageStore(version,profile,true)||isWebPageStore(version,profile,'workspace-v1'))||source.prepare('SELECT store_id FROM b_meta').get()?.store_id!==ledger.meta().store_id)throw Error('B_SNAPSHOT_PROFILE');
+  if(!(version===1&&profile===B_TEST_PROFILE||isWebPageStore(version,profile,true)||isWebPageStore(version,profile,'workspace-v1')||isWebPageStore(version,profile,'site-v1')||isWebPageStore(version,profile,'site-components-v1'))||source.prepare('SELECT store_id FROM b_meta').get()?.store_id!==ledger.meta().store_id)throw Error('B_SNAPSHOT_PROFILE');
   const generation=ledger.locked(()=>{const g=number(ledger.meta(),'generation')+1;if(!Number.isSafeInteger(g))throw Error('B_GENERATION');ledger.database.prepare("UPDATE meta SET generation=?,path=?,mode='FENCED'").run(g,target.databasePath);return g;});
   await backup(source,target.databasePath);chmodSync(target.databasePath,0o600);const db=new DatabaseSync(target.databasePath);try{db.exec('PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;');db.prepare('UPDATE b_meta SET generation=?').run(generation);}finally{db.close();}
  }finally{source.close();}

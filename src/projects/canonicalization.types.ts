@@ -1,5 +1,5 @@
 import type { NoExecutionAdmission } from './envelope.types';
-import type { WEB_PAGE_MANIFEST_PROFILE } from './web-page-repository.dto';
+import type { COMPONENT_PAGE_MANIFEST_PROFILE, WEB_PAGE_MANIFEST_PROFILE } from './web-page-repository.dto';
 
 /** Internal caller-owned, bounded, acyclic plain data ONLY. Readonly is not proof of
  * ownership. No Proxy, accessors, custom prototypes/serializers or concurrent aliases.
@@ -60,6 +60,6 @@ type ManifestScope = Exclude<CanonicalizationScope, 'JCS_DATA_ONLY'>;
 export type ProjectCanonicalizationResult = CanonicalizationFailure<ManifestScope> | (Restrictions & {
   readonly kind: 'canonicalized';
   readonly scope: ManifestScope;
-  readonly canonicalizationProfile: 'zarya.project-manifest.jcs/v1' | typeof WEB_PAGE_MANIFEST_PROFILE;
+  readonly canonicalizationProfile: 'zarya.project-manifest.jcs/v1' | typeof WEB_PAGE_MANIFEST_PROFILE | typeof COMPONENT_PAGE_MANIFEST_PROFILE;
   readonly canonicalText: string;
 });

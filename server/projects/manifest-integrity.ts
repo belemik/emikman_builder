@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { canonicalizeProjectManifest } from '../../src/projects/canonicalize-project';
 import type { TrustedOwnedJcsData } from '../../src/projects/canonicalization.types';
 import type { DeclaredIntegrity } from '../../src/projects/envelope.types';
-import { WEB_PAGE_MANIFEST_PROFILE } from '../../src/projects/web-page-repository.dto';
+import { COMPONENT_PAGE_MANIFEST_PROFILE, WEB_PAGE_MANIFEST_PROFILE } from '../../src/projects/web-page-repository.dto';
 const domain='zarya.project-manifest.jcs/v1';
 /** Platform SHA only. Domain is fixed, no IO/clock/RNG. Reuses the approved S1b wrapper.
  * Caller-owned internal data only; not a decoder, admission or authentication proof. */
@@ -10,8 +10,9 @@ export function computeManifestIntegrity(manifest: TrustedOwnedJcsData) {
   const result=canonicalizeProjectManifest(manifest);
   return result.kind==='canonicalized'?hashManifest(result):result;
 }
-export function computeWebPageManifestIntegrity(manifest: TrustedOwnedJcsData) {
-  const result=canonicalizeProjectManifest(manifest, WEB_PAGE_MANIFEST_PROFILE);
+export function computeWebPageManifestIntegrity(manifest: TrustedOwnedJcsData,
+  profile: typeof WEB_PAGE_MANIFEST_PROFILE | typeof COMPONENT_PAGE_MANIFEST_PROFILE = WEB_PAGE_MANIFEST_PROFILE) {
+  const result=canonicalizeProjectManifest(manifest, profile);
   return result.kind==='canonicalized'?hashManifest(result):result;
 }
 type Canonical = Extract<ReturnType<typeof canonicalizeProjectManifest>, { kind: 'canonicalized' }>;

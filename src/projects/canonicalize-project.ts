@@ -4,7 +4,7 @@ import type { CanonicalizationDiagnostic, CanonicalizationDiagnosticCode,
   CanonicalizationFailure, CanonicalizationScope, JcsCanonicalizationResult,
   ProjectCanonicalizationResult, TrustedOwnedJcsData } from './canonicalization.types';
 
-import { WEB_PAGE_MANIFEST_PROFILE } from './web-page-repository.dto';
+import { COMPONENT_PAGE_MANIFEST_PROFILE, WEB_PAGE_MANIFEST_PROFILE } from './web-page-repository.dto';
 
 const profile = 'zarya.project-manifest.jcs/v1';
 const restrictions = Object.freeze({ executionPermission: 'NOT_GRANTED',
@@ -139,7 +139,7 @@ function timestamp(value: unknown): boolean {
   return year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]
     && Number(value.slice(11, 13)) < 24 && Number(value.slice(14, 16)) < 60 && Number(value.slice(17, 19)) < 60;
 }
-function inspectManifest(value: TrustedOwnedJcsData, version: typeof profile | typeof WEB_PAGE_MANIFEST_PROFILE): CanonicalizationDiagnostic | null {
+function inspectManifest(value: TrustedOwnedJcsData, version: typeof profile | typeof WEB_PAGE_MANIFEST_PROFILE | typeof COMPONENT_PAGE_MANIFEST_PROFILE): CanonicalizationDiagnostic | null {
   const root = closed(value, ['modelId', 'modelVersion', 'canonicalizationProfile', 'projectId', 'revision', 'content'], '$');
   if ('error' in root) return root.error;
   const r = root.fields;
@@ -172,8 +172,8 @@ function inspectManifest(value: TrustedOwnedJcsData, version: typeof profile | t
     if (!Array.isArray(region)) return diagnostic('S1B_DATA_SHAPE', `$/content/${field}`, 'Explicit empty array is required.');
     const snapshot = array(region, `$/content/${field}`);
     if ('error' in snapshot) return snapshot.error;
-    if (field === 'documentHeads' && version === WEB_PAGE_MANIFEST_PROFILE) {
-      const error = inspectDocumentHeads(snapshot.items);
+    if (field === 'documentHeads' && version !== profile) {
+      const error = inspectDocumentHeads(snapshot.items, version === COMPONENT_PAGE_MANIFEST_PROFILE);
       if (error) return error;
       continue;
     }
@@ -196,11 +196,11 @@ function inspectManifest(value: TrustedOwnedJcsData, version: typeof profile | t
 /** Full explicit internal manifest only, NOT P02 DTO projection or production admission. */
 export function canonicalizeProjectManifest(
   candidate: TrustedOwnedJcsData,
-  version: typeof profile | typeof WEB_PAGE_MANIFEST_PROFILE = profile,
+  version: typeof profile | typeof WEB_PAGE_MANIFEST_PROFILE | typeof COMPONENT_PAGE_MANIFEST_PROFILE = profile,
 ): ProjectCanonicalizationResult {
-  const scope = version === WEB_PAGE_MANIFEST_PROFILE
+  const scope = version !== profile
     ? 'PROJECT_MANIFEST_WEB_PAGE_TEST_ONLY' : 'PROJECT_MANIFEST_METADATA_ONLY';
-  if (version !== profile && version !== WEB_PAGE_MANIFEST_PROFILE) {
+  if (version !== profile && version !== WEB_PAGE_MANIFEST_PROFILE && version !== COMPONENT_PAGE_MANIFEST_PROFILE) {
     return failure(scope, diagnostic('S1B_VERSION', '$', 'Unsupported canonicalization profile.'));
   }
   const error = inspectManifest(candidate, version);
@@ -211,7 +211,7 @@ export function canonicalizeProjectManifest(
       canonicalizationProfile: version, canonicalText: result.text });
 }
 
-function inspectDocumentHeads(items: readonly unknown[]): CanonicalizationDiagnostic | null {
+function inspectDocumentHeads(items: readonly unknown[], componentPages: boolean): CanonicalizationDiagnostic | null {
   let previous = '';
   const works = new Set<string>();
   const revisions = new Set<string>();
@@ -230,7 +230,7 @@ function inspectDocumentHeads(items: readonly unknown[]): CanonicalizationDiagno
     previous = doc;
     works.add(work);
     revisions.add(revision);
-    if (fields.get('contract') !== '0.1') return diagnostic('S1B_VERSION', path, 'Unsupported WebPage contract.');
+    if (fields.get('contract') !== '0.1' && !(componentPages && fields.get('contract') === '0.2')) return diagnostic('S1B_VERSION', path, 'Unsupported WebPage contract.');
     for (const name of ['sha256', 'validator', 'renderer', 'assetCatalog']) {
       const value = fields.get(name);
       if (typeof value !== 'string' || value.length !== 64 || !/^[0-9a-f]{64}$/.test(value)) {

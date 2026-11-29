@@ -246,3 +246,55 @@
 .zs-platform[data-zarya-scheme=light] .z-composer-tools>.z-primary:disabled .ds-icon-slot img { filter: brightness(0); }
 .zs-platform .z-header>div { min-width: 0; }
 .zs-platform .z-header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+/* Shell roles only. The document rendered inside Canvas has its own palette. */
+.zarya.zs-platform[data-zarya-scheme=dark] {
+  --zs-background: #14171b;
+  --zs-surface: #1b1f24;
+  --zs-input: #15191e;
+  --zs-raised: #272d34;
+  --zs-border: #353d45;
+  --zs-muted: #b0b8c1;
+  --zs-text: #f2f3f4;
+  --zs-action: #ffa078;
+  --zs-soft: #392c26;
+  --zs-stage: #101317;
+}
+.zarya.zs-platform[data-zarya-scheme=light] {
+  --zs-background: #f4f5f5;
+  --zs-surface: #fff;
+  --zs-raised: #e9ecee;
+  --zs-input: #fbfcfc;
+  --zs-border: #cbd1d4;
+  --zs-muted: #525e66;
+  --zs-stage: #e6eaec;
+}
+.zs-platform .zs-chat-head { min-height: 96px; }
+.zs-platform .zs-chat-head h1 { font-size: clamp(32px,3.5vw,50px); letter-spacing: -.045em; }
+.zs-platform .z-composer { border-radius: 12px; box-shadow: none; }
+.zs-platform .z-composer:focus-within { border-color: var(--zs-control-border); }
+.zs-platform .z-composer-note { color: var(--sub); }
+.zs-platform .z-modal { border: 1px solid var(--line); border-radius: 12px; }
+.zs-platform .z-modal-head { padding-block: 12px; }
+.zs-platform .ze-tree>div span { min-width:0; overflow-wrap:anywhere; }
+.zs-platform .ze-tree>div>.zs-glyph { flex:none; color:var(--sub); }
+.zs-platform .ze-fields label small, .zs-platform .ze-paper-label { font-variant-numeric:tabular-nums; }
+.zs-platform .ze-fields textarea { border-radius:6px; background:var(--zs-input); }
+.zs-platform .ze-stagebar, .zs-platform .ze-side>.zs-panel-heading { background:var(--card); font-weight:600; }
+.zs-platform .ze-scroll { background-image:none; }
+.zs-platform .ze-shell[data-preview=true] .ze-scroll { background:var(--stage); }
+.zs-platform .ze-shell[data-preview=true] .ze-actions>button { border-color:var(--accent); }
+.zs-platform .ze-tree button:focus-visible,
+.zs-platform :is(.z-button,.z-theme-options button,summary,select,textarea,input):not(.zwp-page *):focus-visible {
+  outline:2px solid var(--zs-focus); outline-offset:2px;
+}
+@media (hover:hover) {
+  .zs-platform :is(.ze-tree button,.z-theme-options button,.zs-nav-links button):enabled:hover { background:var(--hover); }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .zarya.zs-platform .z-primary, .zs-platform .ze-expand { transition: transform 100ms ease-out; }
+  .zs-platform :is(.z-primary,.ze-expand):enabled:active { transform:translateY(1px); }
+  .zs-platform .ze-expand .zs-glyph { transition:transform 120ms ease-out; }
+  .zs-platform .ze-inspector-inputs { animation:zs-inspector-in 100ms ease-out; }
+  @keyframes zs-inspector-in { from { opacity:.75; } }
+}

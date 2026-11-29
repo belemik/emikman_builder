@@ -27,7 +27,7 @@ for (const width of [1440, 1280, 800, 390, 375]) {
       await expect(page.locator('.zarya')).toHaveAttribute('data-zarya-scheme', mode);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       expect(await page.locator('.z-scenario').first().evaluate(el => getComputedStyle(el.closest('.zs-platform')!).backgroundColor))
-        .toBe(mode === 'dark' ? 'rgb(20, 21, 23)' : 'rgb(245, 244, 241)');
+        .toBe(mode === 'dark' ? 'rgb(20, 23, 27)' : 'rgb(244, 245, 245)');
       await page.screenshot({ path: info.outputPath(`workspace-${width}-${mode}.png`), fullPage: true });
       if (width <= 800) {
         await page.getByRole('button', { name: 'Открыть меню' }).click();
@@ -131,7 +131,7 @@ test('Workspace profile/settings: honest demo, end-demo action, system theme and
   const dialog = await settings(page);
   await dialog.getByRole('button', { name: 'Тёмная', exact: true }).click();
   await expect(page.locator('.zarya')).toHaveAttribute('data-zarya-scheme', 'dark');
-  expect(await dialog.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(27, 28, 30)');
+  expect(await dialog.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(27, 31, 36)');
   await dialog.getByRole('button', { name: 'Системная', exact: true }).click();
   await page.emulateMedia({ colorScheme: 'dark' }); await expect(page.locator('.zarya')).toHaveAttribute('data-zarya-scheme', 'dark');
   await page.emulateMedia({ colorScheme: 'light' }); await expect(page.locator('.zarya')).toHaveAttribute('data-zarya-scheme', 'light');
