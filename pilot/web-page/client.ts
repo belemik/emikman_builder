@@ -4,7 +4,7 @@ import { parsePersistedSite, parseSiteMetadata, siteMetadata, SITE_COMMAND_VERSI
 import { hasEntityIdShape } from '../../src/projects/compatibility';
 import type { ProjectRevisionReferenceDTO } from '../../src/projects/repository.dto';
 import {
-  ADD_WEB_PAGE_DOCUMENT, CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, WEB_PAGE_COMMAND_VERSION,
+  ADD_WEB_PAGE_DOCUMENT, CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, WEB_PAGE_COMMAND_VERSION, hasWebStudioReceiptDeadline,
   SAVE_COMPONENT_PAGE, COMPONENT_PAGE_COMMAND_VERSION, COMPONENT_PAGE_MANIFEST_PROFILE, isWebPageSave,
   WEB_PAGE_DOCUMENT_LIMIT, WEB_PAGE_MANIFEST_PROFILE, WEB_PAGE_WORKSPACE_COMMAND_VERSION, type WebPageDocumentSummary,
 } from '../../src/projects/web-page-repository.dto';
@@ -38,13 +38,16 @@ export async function loginWithPassword(password: string): Promise<BrowserSessio
   const response = await fetch(WEB_PAGE_WORKSPACE_HTTP_PATH + '/session/dev-password', {
     method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: password,
     credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(6000),
-  });
+  }).catch(() => { throw Error('C_AUTH_NETWORK'); });
   const result = record(await response.json());
   if (!response.ok) {
     if (response.status === 429 && result?.error === 'C_PASSWORD_LIMIT') throw Error('C_PASSWORD_LIMIT');
     if (response.status === 503 && result?.error === 'C_PASSWORD_SETUP') throw Error('C_PASSWORD_SETUP');
     if (response.status === 405 && result?.error === 'C_METHOD') throw Error('C_PASSWORD_DISABLED');
-    throw Error(response.status === 401 ? 'C_CLAIM' : 'C_AUTH_UNAVAILABLE');
+    if (response.status === 401 && result?.scope === WEB_PAGE_WORKSPACE_HTTP_SCOPE && result.error === 'C_SESSION') {
+      throw Error('C_PASSWORD_DENIED');
+    }
+    throw Error('C_AUTH_UNAVAILABLE');
   }
   if (result?.scope !== WEB_PAGE_WORKSPACE_HTTP_SCOPE || typeof result.handle !== 'string'
     || !/^zb_[0-9a-f]{32}$/.test(result.handle) || !hex(result.accountTag)) throw Error('C_CLAIM_RESPONSE');
@@ -64,8 +67,11 @@ export function sameContext(a: PinnedContext, b: PinnedContext): boolean {
   return a.contract === b.contract && a.validator === b.validator && a.renderer === b.renderer && a.assetCatalog === b.assetCatalog;
 }
 
-export async function dispatch(token: string, command: Command, status = false, signal?: AbortSignal): Promise<Record<string, unknown>> {
-  const mode = status ? 'status' : 'commands';
+export function dispatch(token: string, command: Command, status = false, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  return requestCommand(token, command, status ? 'status' : 'commands', signal);
+}
+
+async function requestCommand(token: string, command: Command, mode: 'commands' | 'status' | 'recovery', signal?: AbortSignal): Promise<Record<string, unknown>> {
   const response = await fetch(WEB_PAGE_WORKSPACE_HTTP_PATH + '/' + mode + '/' + command.op, {
     method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000),
@@ -77,19 +83,19 @@ export async function dispatch(token: string, command: Command, status = false, 
   if (envelope?.scope !== WEB_PAGE_WORKSPACE_HTTP_SCOPE) throw Error('C_SCOPE');
   const result = record(envelope.result);
   if (result?.kind === 'receipt-expired') {
-    if (status && response.status === 410 && (command.op === CREATE_WEB_PAGE_PROJECT || isWebPageSave(command.op))) return result;
+    if (mode === 'status' && response.status === 410 && hasWebStudioReceiptDeadline(command.op)) return result;
     throw Error('C_RESULT_UNCONFIRMED');
   }
-  if (result && (response.ok || response.status === 409 || response.status === 422)) return result;
+  if (result && (response.ok || mode !== 'recovery' && (response.status === 409 || response.status === 422))) return result;
   // C_CAPACITY is emitted by acquire() before this request reaches Storage.
   // A full queue on the status endpoint says nothing about the original write.
-  if (!status && (command.op === SITE_WRITE || command.op === SHELL_WRITE || isWebPageSave(command.op)) && response.status === 503 && !result
+  if (mode === 'commands' && (command.op === SITE_WRITE || command.op === SHELL_WRITE || isWebPageSave(command.op)) && response.status === 503 && !result
     && envelope.error === 'C_CAPACITY' && envelope.outcome === 'UNKNOWN_OUTCOME') return { kind: 'not-admitted' };
   if (response.status === 400 && envelope.error === 'C_COMMAND') return { kind: 'invalid' };
   if (response.status === 401 && envelope.error === 'C_SESSION') {
-    return { kind: 'session-expired', notAdmitted: !status && envelope.outcome === 'NOT_ADMITTED' };
+    return { kind: 'session-expired', notAdmitted: mode === 'commands' && envelope.outcome === 'NOT_ADMITTED' };
   }
-  if (!status && response.status === 503 && envelope.outcome === 'NOT_ADMITTED'
+  if (mode === 'commands' && response.status === 503 && envelope.outcome === 'NOT_ADMITTED'
     && (envelope.error === 'C_CAPACITY' || envelope.error === 'C_QUEUE')) return { kind: 'not-admitted' };
   if ((response.status === 401 || response.status === 403) && (command.op === READ_WEB_PAGE || command.op === LIST_WEB_PAGE_DOCUMENTS || command.op === SITE_READ)) return { kind: 'denied' };
   throw Error('C_RESULT_UNCONFIRMED');
@@ -229,6 +235,29 @@ export async function confirmSave(result: Record<string, unknown>, command: Comm
     || (isWebPageSave(command.op) && confirmed.documentId !== request.documentId)
     || confirmed.sha256 !== await digest(new TextEncoder().encode(request.payload))) throw Error('C_WEB_DIGEST');
   return confirmed;
+}
+
+export type OperationProof = { kind: 'committed'; revision: Confirmed['revision']; documentId?: string }
+  | { kind: 'rejected' };
+
+export async function recoverOperation(token: string, command: Command): Promise<OperationProof | 'session-expired'> {
+  const proof = await requestCommand(token, command, 'recovery');
+  if (proof.kind === 'session-expired') return proof.kind;
+  if (typeof proof.operationId !== 'string' || !/^bop_[0-9a-f-]{36}$/.test(proof.operationId)) throw Error('C_WEB_OPERATION_PROOF');
+  if (proof.kind === 'operation-rejected' && proof.operationStatus === 'REJECTED') {
+    const request = record(JSON.parse(command.bytes));
+    if (!request || proof.idempotencyKey !== request.idempotencyKey || proof.projectId !== (request.projectId ?? null)) {
+      throw Error('C_WEB_OPERATION_PROOF');
+    }
+    return { kind: 'rejected' };
+  }
+  if (proof.kind !== 'operation-recovered' || proof.operationStatus !== 'COMMITTED') throw Error('C_WEB_OPERATION_PROOF');
+  // The proof carries the same immutable outcome fields as a committed write.
+  const committed = { ...proof, kind: 'committed' };
+  const { revision, documentId } = command.op === SHELL_WRITE ? { ...confirmShellSave(committed, command), documentId: undefined }
+    : command.op === SITE_WRITE ? { ...confirmSiteSave(committed, command), documentId: undefined }
+    : await confirmSave(committed, command);
+  return { kind: 'committed', revision, documentId };
 }
 
 export function parseLocator(text: string): Locator | null {

@@ -73,12 +73,17 @@ export type SharedPageChrome = {
   inspect: (layer: SharedLayer) => ReactNode;
 };
 
-export function WebPageEditor({ session, onBack, storageControls, projectLabel, shared, initialPreview = false, initialSelection, onSelectionChange, pageTitle = 'Страница события' }: {
+export function WebPageEditor({ session, onBack, storageControls, projectLabel, shared, initialPreview = false, initialSelection, onSelectionChange, onPreviewChange, pageTitle = 'Страница события' }: {
   session: Session; onBack: () => void; storageControls?: ReactNode; pageTitle?: string; projectLabel?: string; shared?: SharedPageChrome; initialPreview?: boolean; initialSelection?: Layer | null; onSelectionChange?: (layer: Layer) => void;
+  onPreviewChange?: () => void;
 }) {
   const narrow = useNarrow();
   const [device, setDevice] = useState<Device>(() => window.innerWidth < 550 ? 'Mobile' : window.innerWidth <= 800 ? 'Tablet' : 'Desktop');
   const [preview, setPreview] = useState(initialPreview);
+  function changePreview(value: boolean) {
+    onPreviewChange?.();
+    setPreview(value);
+  }
   const [customWidth, setCustomWidth] = useState(1024);
   const [zoom, setZoom] = useState('fit');
   const [available, setAvailable] = useState(0);
@@ -165,7 +170,7 @@ export function WebPageEditor({ session, onBack, storageControls, projectLabel, 
       <div className="zs-switch ze-devices" role="group" aria-label="Размер страницы">{(Object.keys(deviceIcons) as Device[]).map(value =>
         <button key={value} aria-label={value} title={value} aria-pressed={device === value} onClick={() => setDevice(value)}><Glyph name={deviceIcons[value]} /></button>)}</div>
       <div className="ze-actions"><ThemeSelect />{!storageControls && <Status tone={session.dirty ? 'draft' : session.feedback === 'Применено в сессии' ? 'ok' : 'neutral'}>{status}</Status>}
-        <button ref={previewTrigger} className="z-button" onClick={() => setPreview(!preview)} aria-label={preview ? 'В редактор' : 'Preview'}><Glyph name={preview ? 'back' : 'eye'} /><span>{preview ? 'В редактор' : 'Preview'}</span></button></div>
+        <button ref={previewTrigger} className="z-button" onClick={() => changePreview(!preview)} aria-label={preview ? 'В редактор' : 'Preview'}><Glyph name={preview ? 'back' : 'eye'} /><span>{preview ? 'В редактор' : 'Preview'}</span></button></div>
     </header>
     {storageControls}
     {session.components && !preview && <div className="ze-history" role="group" aria-label="История действий страницы">
@@ -210,7 +215,7 @@ export function WebPageEditor({ session, onBack, storageControls, projectLabel, 
       open={narrow && !!panel} onClose={() => setPanel(null)} dismissLabel="На холст" returnFocusRef={returnFocus} returnFocusSelector=".ze-identity h1">
       {panel === 'layers' ? tree : properties(() => {
         returnFocus.current = previewTrigger.current;
-        setPanel(null); setPreview(true);
+        setPanel(null); changePreview(true);
       })}</Modal>
   </main>;
 }

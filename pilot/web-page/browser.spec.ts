@@ -350,7 +350,7 @@ test('the password-only form supports reveal, Enter and accessible validation in
     page.on('request', request => { if (request.url().endsWith('/session/dev-password')) attempts++; });
     await page.goto(h.info.url);
     const field = page.getByLabel('Пароль', { exact: true });
-    const feedback = page.getByRole('alert').filter({ hasText: 'Введите пароль длиной' });
+    const feedback = page.getByRole('alert').filter({ hasText: 'Вставьте пароль целиком' });
     await expect(page.getByRole('button', { name: 'Войти', exact: true })).toBeVisible();
     await expect(page.getByText(/одноразовый код/i)).toHaveCount(0);
     async function rejectInvalid(expectedAttempts: number) {
@@ -359,7 +359,7 @@ test('the password-only form supports reveal, Enter and accessible validation in
       await expect(feedback).toBeVisible();
       await expect(field).toBeFocused();
       await expect(field).toHaveAttribute('aria-invalid', 'true');
-      await expect(field).toHaveAccessibleDescription(/Введите пароль длиной/);
+      await expect(field).toHaveAccessibleDescription(/Вставьте пароль целиком.*12–256 байт UTF-8/);
       expect(attempts).toBe(expectedAttempts);
     }
     await rejectInvalid(0);
@@ -395,21 +395,143 @@ test('the password-only form supports reveal, Enter and accessible validation in
   } finally { await cleanup(children); }
 });
 
-test('the password form reports wrong credentials and temporary rate limiting', async ({ page }) => {
+test('the password form reports wrong credentials and temporary rate limiting', async ({ page }, info) => {
   const children: Instance[] = [];
   try {
     const h = await start(children);
     await page.goto(h.info.url);
     const field = page.getByLabel('Пароль', { exact: true });
+    const alert = page.locator('.live-access [role=alert]');
+    await enterSecret(field, 'synthetic-wrong-test-passphrase');
+    await field.press('Enter');
+    await expect(alert).toHaveText(/парол/i);
+    await evidence(page, info, 'login-wrong-password');
+    await expect(field).toBeFocused();
     for (let attempt = 0; attempt < 5; attempt++) {
-      await submitPassword(page, 'Войти', 'synthetic-wrong-test-passphrase');
-      await expect(field).toHaveAccessibleDescription('Не удалось войти с этим паролем.');
+      if (attempt > 0) await submitPassword(page, 'Войти', 'synthetic-wrong-test-passphrase');
+      await expect(alert).toHaveText('Пароль не подошёл. Введите его ещё раз.');
+      await expect(field).toHaveAccessibleDescription('Пароль не подошёл. Введите его ещё раз.');
+      await expect(field).toHaveAttribute('aria-invalid', 'true');
+      await expect(field).toBeFocused();
+      await expect(field).toHaveValue('');
+      await expect(field).toHaveAttribute('type', 'password');
     }
     await submitPassword(page, 'Войти');
     await expect(field).toHaveAccessibleDescription('Слишком много попыток. Повторите через минуту.');
+    await expect(field).not.toHaveAttribute('aria-invalid');
+    await expect(field).toBeFocused();
     await expect(page.getByRole('region', { name: 'Мои документы' })).toHaveCount(0);
   } finally { await cleanup(children); }
 });
+
+test('password transport failure informs the user without marking the password invalid or stealing focus', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const h = await start(children);
+    await page.goto(h.info.url);
+    const field = page.getByLabel('Пароль', { exact: true });
+    const theme = page.getByLabel('Тема оболочки');
+    let complete = () => {};
+    const pending = new Promise<void>(resolve => { complete = resolve; });
+    await page.route('**/session/dev-password', async route => {
+      await pending;
+      await route.abort('internetdisconnected');
+    }, { times: 1 });
+    try {
+      await enterSecret(field, fixturePassword);
+      await field.press('Enter');
+      await expect(page.getByRole('button', { name: 'Войти', exact: true })).toBeDisabled();
+      await theme.focus();
+    } finally { complete(); }
+    await expect(field).toHaveAccessibleDescription('Не удалось связаться с сервером. Проверьте соединение и повторите попытку.');
+    await expect(field).not.toHaveAttribute('aria-invalid');
+    await expect(field).toHaveValue('');
+    await expect(theme).toBeFocused();
+
+    await page.route('**/session/dev-password', route => route.abort('internetdisconnected'), { times: 1 });
+    await enterSecret(field, fixturePassword);
+    await field.press('Enter');
+    await expect(field).toHaveAccessibleDescription(/Не удалось связаться с сервером/);
+    await expect(field).toBeFocused();
+
+    await submitPassword(page, 'Войти');
+    await expect(page.getByRole('region', { name: 'Мои документы' })).toBeVisible();
+  } finally { await cleanup(children); }
+});
+
+test('password input and paste use the 12–256 UTF-8 byte limits without truncating input', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const h = await start(children);
+    let requests = 0;
+    page.on('request', req => { if (req.url().endsWith('/session/dev-password')) requests++; });
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: h.info.url });
+    await page.goto(h.info.url);
+    const field = page.getByLabel('Пароль', { exact: true });
+    async function paste(value: string) {
+      await page.evaluate(value => navigator.clipboard.writeText(value), value);
+      await field.focus();
+      await page.keyboard.press('ControlOrMeta+a');
+      await page.keyboard.press('ControlOrMeta+v');
+      await expect(field).toHaveValue(value);
+    }
+    const lengthHint = /Вставьте пароль целиком.*12–256 байт UTF-8/;
+    await field.pressSequentially('a'.repeat(11));
+    await field.press('Enter');
+    await expect(field).toHaveAccessibleDescription(lengthHint);
+    await expect(field).toHaveValue('a'.repeat(11));
+    expect(requests).toBe(0);
+
+    for (const [i, value] of ['a'.repeat(12), 'ё'.repeat(6), '😀'.repeat(64)].entries()) {
+      await paste(value);
+      const response = page.waitForResponse(res => res.url().endsWith('/session/dev-password'));
+      await field.press('Enter');
+      expect((await response).status()).toBe(401);
+      await expect(field).toHaveAccessibleDescription(/Пароль не подошёл/);
+      expect(requests).toBe(i + 1);
+    }
+    for (const value of ['a'.repeat(257), '😀'.repeat(64) + 'я']) {
+      await paste(value);
+      await field.press('Enter');
+      await expect(field).toHaveAccessibleDescription(lengthHint);
+      await expect(field).toHaveValue(value);
+      expect(requests).toBe(3);
+    }
+  } finally { await cleanup(children); }
+});
+
+for (const width of [320, 390, 768, 1440]) {
+  test('login error retains visible keyboard focus across themes at ' + width + ' px', async ({ page }, info) => {
+    const children: Instance[] = [];
+    try {
+      const h = await start(children);
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(h.info.url);
+      const field = page.getByLabel('Пароль', { exact: true });
+      const theme = page.getByLabel('Тема оболочки');
+      const shell = page.locator('.zs-platform');
+      const modes = [{ mode: 'light', scheme: 'light' }, { mode: 'dark', scheme: 'dark' },
+        { mode: 'system', scheme: 'light' }, { mode: 'system', scheme: 'dark' }] as const;
+      for (const { mode, scheme } of modes) {
+        await page.emulateMedia({ colorScheme: scheme });
+        await theme.selectOption(mode);
+        await expect(shell).toHaveAttribute('data-zarya-scheme', scheme);
+        await enterSecret(field, 'synthetic-wrong-test-passphrase');
+        await field.press('Enter');
+        await expect(field).toHaveAccessibleDescription(/Пароль не подошёл/);
+        await expect(field).toBeFocused();
+        await expect(field).toHaveCSS('outline-style', 'solid');
+        expect(await field.evaluate(input => getComputedStyle(input).borderColor !== getComputedStyle(input).outlineColor)).toBe(true);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+        if (mode !== 'system' && (width === 320 || width === 1440)) await evidence(page, info, 'login-' + mode);
+        await page.keyboard.press('Tab');
+        await expect(page.getByRole('button', { name: 'Показать пароль' })).toBeFocused();
+        await page.keyboard.press('Shift+Tab');
+        await expect(field).toBeFocused();
+      }
+    } finally { await cleanup(children); }
+  });
+}
 
 test('browser reauthenticates the owner after restart, then recovers the original receipt', async ({ page }) => {
   const children: Instance[] = [];
@@ -491,8 +613,14 @@ test('expired editor session resumes without losing applied work or newer Inspec
     const title = page.getByLabel(/^Заголовок/), body = page.getByLabel(/^Основной текст/);
     await body.fill('Невнесённый текст после окончания сессии');
     await page.getByText('Повторная авторизация', { exact: true }).click();
+    const password = page.getByLabel('Пароль', { exact: true });
+    await submitPassword(page, 'Обновить сессию', 'synthetic-wrong-test-passphrase');
+    await expect(password).toHaveAccessibleDescription(/Пароль не подошёл/);
+    await expect(password).toHaveAttribute('aria-invalid', 'true');
+    await expect(password).toBeFocused();
     await reauthorize(page, pilot.instance, 'foreignCode');
     await expect(page.getByText('Сессию для этой ревизии подтвердить не удалось.')).toBeVisible();
+    await expect(password).not.toHaveAttribute('aria-invalid');
     await reauthorize(page, pilot.instance, 'ownerCode');
     await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
     await expect(title).toHaveValue('Применено до истечения');
@@ -647,7 +775,7 @@ test('an expired Create receipt unlocks the owned list without assuming success 
     await expect(document).toHaveCount(1);
     await document.press('Enter');
     await expect(page.getByTestId('pilot-revision')).toHaveText(committedRevision!);
-    await expect(status).toHaveText('Открыта подтверждённая ревизия');
+    await expect(status).toHaveText(/Исход операции не подтверждён/);
     expect(commands).toHaveLength(1);
     expect(statusRequests).toEqual([commands[0], commands[0], commands[0]]);
   } finally { await pilot.close(); }
@@ -721,11 +849,191 @@ for (const concurrentSave of [false, true]) {
       await expect(page.getByTestId('pilot-revision')).toHaveText(winnerRevision!);
       await expect(recovery).toBeVisible();
       await expect(save).toBeDisabled();
+      await page.getByRole('button', { name: 'К моим документам', exact: true }).click();
+      const proof = page.waitForResponse(r => r.url().endsWith('/recovery/save-web-page-v1'));
+      await page.getByRole('button', { name: 'Сверить исходную операцию' }).press('Enter');
+      const result = await (await proof).json();
+      if (concurrentSave) {
+        expect(result.result.kind).toBe('operation-rejected');
+        expect(result.result).not.toHaveProperty('receipt');
+        await expect(page.getByText('Подтверждено: исходная операция отклонена. Записи не было.')).toBeFocused();
+      } else {
+        expect(result.result).toMatchObject({ kind: 'operation-recovered', receipt: { document: { revisionId: winnerRevision } } });
+        await expect(page.getByText(/Исходная операция подтверждена/)).toBeFocused();
+      }
+      await expect(recovery).toBeVisible();
       expect(commands).toHaveLength(1);
       expect(statusRequests).toEqual([commands[0], commands[0]]);
     } finally { await pilot.close(); }
   });
 }
+
+for (const operation of ['add-web-page-document-v1', 'save-site-manifest-v1', 'save-site-shell-v1'] as const) {
+  test('real receipt deadline for ' + operation + ' preserves drafts and reopens the committed revision', async ({ page }, info) => {
+    test.setTimeout(115_000);
+    const children: Instance[] = [];
+    try {
+      const server = await start(children);
+      await enter(page, server);
+      await create(page);
+      const docs = page.getByRole('region', { name: 'Мои документы' });
+      const pages = page.getByRole('navigation', { name: 'Страницы проекта' });
+      const original = (await page.getByTestId('pilot-revision').textContent())!;
+      await edit(page, 'Применённый черновик A', 'Применённый текст A');
+      await page.getByLabel(/^Основной текст/).fill('Неприменённый черновик A · 😀');
+      const shell = operation === 'save-site-shell-v1';
+      const structure = operation === 'save-site-manifest-v1';
+      if (structure || shell) {
+        await pages.getByRole('button', { name: 'Структура сайта' }).press('Enter');
+        if (shell) {
+          await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+          await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+          await page.getByRole('button', { name: 'Вернуться в Editor' }).click();
+          await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Header', exact: true }).press('Enter');
+          await page.getByLabel('Название сайта').fill('Сохранённая оболочка');
+          await page.getByLabel('Подтверждаю изменение общих компонентов').check();
+        } else {
+          await page.getByRole('textbox', { name: 'Slug', exact: true }).fill('new-route');
+        }
+      }
+
+      const commands: Array<string | null> = [], checks: Array<string | null> = [];
+      page.on('request', request => {
+        if (request.url().endsWith('/commands/' + operation)) commands.push(request.postData());
+        if (request.url().endsWith('/status/' + operation)) checks.push(request.postData());
+      });
+      let commitTime = 0, committedProject = '', addedDocument = '';
+      const commandPath = '**/commands/' + operation, statusPath = '**/status/' + operation;
+      await page.route(commandPath, async route => {
+        const response = await route.fetch({ maxRetries: 0 });
+        expect(response.status()).toBe(200);
+        const result = (await response.json()).result;
+        expect(result.kind).toBe('committed');
+        committedProject = result.receipt.revision.id;
+        addedDocument = result.receipt.document?.documentId ?? '';
+        commitTime = Date.now();
+        await route.abort('failed');
+      }, { times: 1 });
+      const action = page.getByRole('button', {
+        name: shell ? 'Сохранить Site Shell' : structure ? 'Сохранить структуру' : 'Добавить страницу', exact: true,
+      });
+      await action.click();
+      const status = page.getByTestId('storage-status');
+      await expect(status).toContainText('Исход сохранения неизвестен');
+      expect(committedProject).not.toBe('');
+      expect(commitTime).toBeGreaterThan(0);
+
+      const check = page.getByRole('button', { name: 'Проверить receipt' });
+      await page.route(statusPath, route => route.abort('internetdisconnected'), { times: 1 });
+      await check.click();
+      await expect(status).toContainText('Исход сохранения неизвестен');
+      await expect(check).toBeEnabled();
+      await expect(action).toBeDisabled();
+
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, 65_100 - (Date.now() - commitTime))));
+      const checkReceipt = page.waitForResponse(response => response.url().endsWith('/status/' + operation));
+      await check.click();
+      const expired = await checkReceipt;
+      const result = (await expired.json()).result;
+      const report = { operation, secondsSinceCommit: (Date.now() - commitTime) / 1000, http: expired.status(), kind: result.kind, commands: commands.length, statusRequests: checks.length };
+      writeFileSync(info.outputPath('deadline.json'), JSON.stringify(report, null, 2));
+      expect(report.secondsSinceCommit).toBeGreaterThanOrEqual(65);
+      expect(expired.status()).toBe(410);
+      expect(result.kind).toBe('receipt-expired');
+      expect(result.receipt).toBeUndefined();
+      expect(result.operationStatus).toBeUndefined();
+      await expect(status).toContainText('Срок проверки receipt истёк. Исход операции не подтверждён.');
+      await expect(check).toHaveCount(0);
+      await page.getByRole('button', { name: 'К моим документам', exact: true }).click();
+
+      const recovery = page.getByRole('region', { name: 'Правки после истечения receipt' });
+      await recovery.locator('summary').click();
+      const savedDraft = JSON.parse(await recovery.getByLabel('Правки для ручного копирования').inputValue());
+      const [entry] = Array.isArray(savedDraft) ? savedDraft : savedDraft.documents;
+      expect(entry.revisionId).toBe(original);
+      expect(entry.applied.hero.heading).toBe('Применённый черновик A');
+      expect(entry.draft.hero.body).toBe('Неприменённый черновик A · 😀');
+      if (structure) expect(Object.values(savedDraft.structure.pages)).toContainEqual({ slug: 'new-route' });
+      if (shell) expect(savedDraft.shell.header.siteName).toBe('Сохранённая оболочка');
+
+      const proof = page.waitForResponse(r => r.url().endsWith('/recovery/' + operation));
+      await page.getByRole('button', { name: 'Сверить исходную операцию' }).press('Enter');
+      const confirmation = await proof;
+      expect(confirmation.status()).toBe(200);
+      expect(confirmation.request().postData()).toBe(commands[0]);
+      expect((await confirmation.json()).result).toMatchObject({ kind: 'operation-recovered', receipt: {
+        revision: { id: committedProject }, ...(addedDocument ? { document: { documentId: addedDocument } } : {}),
+      } });
+      await expect(page.getByText(/Исходная операция подтверждена/)).toBeFocused();
+      if (addedDocument) await expect(docs.getByRole('button', { name: 'Вторая страница события', exact: true })).toHaveCount(1);
+      await docs.getByRole('button', { name: 'День открытых мастерских', exact: true }).click();
+      await page.getByText('Подтверждённая ревизия', { exact: true }).click();
+      const locator = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(locator.revision.id).toBe(committedProject);
+      await expect(page.getByTestId('pilot-revision')).toHaveText(original);
+      await expect(recovery).toBeVisible();
+      expect(commands).toHaveLength(1);
+      expect(checks).toEqual([commands[0], commands[0]]);
+    } finally { await cleanup(children); }
+  });
+}
+
+test('a failed Preview-to-Editor read keeps Preview open and never saves to the previously active page', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    await enter(page, server);
+    await create(page);
+    const pages = page.getByRole('navigation', { name: 'Страницы проекта' });
+    await pages.getByRole('button', { name: 'Добавить страницу' }).click();
+    await expect(pages.getByRole('button', { name: 'Вторая страница события' })).toHaveAttribute('aria-current', 'page');
+    await pages.getByRole('button', { name: 'Добавить страницу' }).click();
+    await expect(pages.getByRole('button', { name: 'Страница события 3' })).toHaveAttribute('aria-current', 'page');
+    await pages.getByRole('button', { name: 'Структура сайта' }).click();
+    await page.getByRole('list', { name: 'Порядок страниц' }).getByRole('listitem')
+      .filter({ has: page.locator('input[value="День открытых мастерских"]') }).getByRole('radio', { name: 'Главная' }).check();
+    await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+    await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+    await page.getByRole('button', { name: 'К Workspace' }).click();
+    await page.getByRole('region', { name: 'Мои документы' }).getByRole('button', { name: 'День открытых мастерских', exact: true }).click();
+    await expect(pages.getByRole('button', { name: 'День открытых мастерских', exact: true })).toHaveAttribute('aria-current', 'page');
+    await pages.getByRole('button', { name: 'Структура сайта' }).click();
+    await page.getByRole('button', { name: 'Preview сайта', exact: true }).click();
+    const preview = page.getByRole('region', { name: 'Preview сайта' });
+    await expect(preview.locator('article').getByRole('heading', { name: 'День открытых мастерских', exact: true })).toBeVisible();
+    const readPath = '/commands/read-web-page-v1';
+    const loaded = page.waitForResponse(r => r.url().endsWith(readPath));
+    await preview.getByRole('link', { name: 'Вторая страница события' }).click();
+    const previewRead = await loaded;
+    expect(previewRead.status()).toBe(200);
+    const target = JSON.parse(previewRead.request().postData()!);
+    await expect(preview.locator('article').getByRole('heading', { name: 'Вторая страница события' })).toBeVisible();
+    await page.route('**' + readPath, route => route.fulfill({ status: 503,
+      json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY', outcome: 'NOT_ADMITTED' },
+    }), { times: 1 });
+    const failed = page.waitForResponse(r => r.url().endsWith(readPath) && r.status() === 503);
+    const open = preview.getByRole('button', { name: 'Редактировать эту страницу' });
+    await open.press('Enter');
+    expect(JSON.parse((await failed).request().postData()!)).toEqual(target);
+    await expect(page.getByTestId('storage-status')).toHaveText('Не удалось открыть указанную ревизию.');
+    await evidence(page, info, 'preview-open-refused');
+    await expect(preview).toBeVisible();
+    const saves = page.getByRole('button', { name: 'Сохранить', exact: true });
+    await expect(saves).toHaveCount(0);
+
+    const reopened = page.waitForResponse(r => r.url().endsWith(readPath) && r.status() === 200);
+    await open.press('Enter');
+    expect(JSON.parse((await reopened).request().postData()!)).toEqual(target);
+    await expect(pages.getByRole('button', { name: 'Вторая страница события' })).toHaveAttribute('aria-current', 'page');
+    await edit(page, 'Сохранить только в B');
+    const saveResponse = page.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+    await saves.click();
+    const written = await saveResponse;
+    expect(written.status()).toBe(200);
+    expect((await written.json()).result.receipt.document.documentId).toBe(target.documentId);
+  } finally { await cleanup(children); }
+});
+
 
 test('document discovery exposes bounded loading and error states and supports safe retry', async ({ page }) => {
   const children: Instance[] = [];
@@ -1150,7 +1458,7 @@ test('persistent DEV password signs in two tabs, revokes only one and reopens af
     const first = await start(children, [], fixtureHome);
     await page.goto(first.info.url);
     await submitPassword(page, 'Войти', 'synthetic-wrong-test-passphrase');
-    await expect(page.getByRole('alert')).toContainText('Не удалось войти с этим паролем');
+    await expect(page.getByRole('alert')).toContainText('Пароль не подошёл. Введите его ещё раз.');
     await submitPassword(page, 'Войти');
     await create(page);
     await edit(page, 'Подтверждено через DEV-пароль');
@@ -1414,7 +1722,9 @@ for (const width of [1440, 768, 390, 320]) {
       await expect(site.locator('article').getByRole('heading', { name: 'Страница события 3' })).toBeVisible();
       await evidence(fresh, info, 'persisted-preview-' + width);
       await site.getByRole('link', { name: 'Открытие' }).press('Enter');
-      await site.getByRole('button', { name: 'Редактировать эту страницу' }).press('Enter');
+      const editPreviewPage = site.getByRole('button', { name: 'Редактировать эту страницу' });
+      await expect(editPreviewPage).toBeEnabled();
+      await editPreviewPage.press('Enter');
       await fresh.getByText('Подтверждённая ревизия', { exact: true }).click();
       await expect(fresh.getByTestId('pilot-revision')).toHaveText(first.document.revisionId);
       await expect(fresh.getByTestId('pilot-digest')).toHaveText(first.document.sha256);
@@ -2438,6 +2748,7 @@ test('Unified Workspace resumes and saves a parked draft beyond the real 32-docu
 });
 
 test('Unified Workspace recovers an expired Save without losing either project draft', async ({ page }) => {
+  test.setTimeout(120_000);
   const pilot = await expiredPilot(adoptionFlags);
   try {
     await enter(page, pilot.instance);
@@ -2451,17 +2762,22 @@ test('Unified Workspace recovers an expired Save without losing either project d
     await edit(page, 'Сохранённый на сервере заголовок');
     let writes = 0;
     let savedRevision: string | undefined;
+    let committedAt = 0;
     page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v1')) writes++; });
     await page.route('**/commands/save-web-page-v1', async route => {
       const response = await route.fetch({ maxRetries: 0 });
       expect(response.status()).toBe(200);
       savedRevision = (await response.json()).result.receipt.document.revisionId;
+      committedAt = performance.now();
       await route.abort('failed');
     }, { times: 1 });
     await studio.getByRole('button', { name: 'Сохранить', exact: true }).click();
     await expect(studio.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
     const heading = studio.getByRole('complementary', { name: 'Inspector WebPage' }).getByLabel(/^Заголовок/);
     await heading.fill('Свежий ручной ввод');
+    expect(committedAt).toBeGreaterThan(0);
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, 65_100 - (performance.now() - committedAt))));
+    expect(performance.now() - committedAt).toBeGreaterThanOrEqual(65_000);
     await pilot.expire();
     const check = studio.getByRole('button', { name: 'Проверить receipt' });
     await check.click();
@@ -2471,6 +2787,18 @@ test('Unified Workspace recovers an expired Save without losing either project d
     await expect(check).toBeEnabled();
     await check.click();
     await expect(studio.getByTestId('storage-status')).toContainText('Срок проверки receipt истёк');
+    await expect(heading).toHaveValue('Свежий ручной ввод');
+    await expect(studio.getByRole('button', { name: 'Закрыть Studio проекта' })).toBeDisabled();
+    await studio.getByRole('button', { name: 'К моим документам', exact: true }).click();
+    await openAdopted(page, 'Черновик другого проекта').click();
+    await expect(studio.getByTestId('storage-status')).toHaveText('Применено в сессии');
+    await studio.getByRole('button', { name: 'К Workspace' }).click();
+    await libraryMain(page).getByRole('button', { name: 'Продолжить проект Проект с истёкшим receipt' }).click();
+    await expect(heading).toHaveValue('Свежий ручной ввод');
+    const proof = page.waitForResponse(r => r.url().endsWith('/recovery/save-web-page-v1'));
+    await studio.getByRole('button', { name: 'Сверить исходную операцию' }).press('Enter');
+    expect((await (await proof).json()).result).toMatchObject({ kind: 'operation-recovered', receipt: { document: { revisionId: savedRevision } } });
+    await expect(studio.getByText(/Исходная операция подтверждена/)).toBeFocused();
     await expect(heading).toHaveValue('Свежий ручной ввод');
     await studio.getByRole('button', { name: 'К моим документам', exact: true }).click();
     const recovery = libraryMain(page).getByRole('region', { name: 'Правки после истечения receipt' });
@@ -2486,3 +2814,545 @@ test('Unified Workspace recovers an expired Save without losing either project d
     expect(writes).toBe(1);
   } finally { await pilot.close(); }
 });
+
+const navigationRead = '/commands/read-web-page-v1';
+const pageA = 'День открытых мастерских';
+const pageB = 'Вторая страница события';
+const pageC = 'Страница события 3';
+
+async function navigationSite(page: Page, server: Instance, secondProject = false) {
+  await enter(page, server);
+  await create(page);
+  const strip = page.getByRole('navigation', { name: 'Страницы проекта' });
+  const ids: Record<string, string> = {};
+  for (const title of [pageB, pageC]) {
+    const added = page.waitForResponse(r => r.url().endsWith('/commands/add-web-page-document-v1'));
+    await strip.getByRole('button', { name: 'Добавить страницу' }).click();
+    ids[title] = (await (await added).json()).result.receipt.document.documentId;
+    await expect(strip.getByRole('button', { name: title })).toHaveAttribute('aria-current', 'page');
+  }
+  await strip.getByRole('button', { name: 'Структура сайта' }).click();
+  const rows = page.getByRole('list', { name: 'Порядок страниц' });
+  const row = (title: string) => rows.getByRole('listitem').filter({ has: page.locator('input[value="' + title + '"]') });
+  await row(pageA).getByRole('radio', { name: 'Главная' }).check();
+  await row(pageB).getByLabel('Slug').fill('beta');
+  await row(pageC).getByLabel('Slug').fill('gamma');
+  await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+  await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+  await page.getByRole('button', { name: 'К Workspace' }).click();
+  const docs = page.getByRole('region', { name: 'Мои документы' });
+  if (secondProject) {
+    const created = page.waitForResponse(r => r.url().endsWith('/commands/create-web-page-project-v1'));
+    await page.getByRole('button', { name: 'Создать проект сайта' }).click();
+    const receipt = (await (await created).json()).result.receipt;
+    ids.other = receipt.document.documentId;
+    ids.otherProject = receipt.revision.projectId;
+    const mine = docs.getByRole('region', { name: /^Проект сайта/ }).filter({ hasNot: page.getByRole('button', { name: pageB, exact: true }) });
+    await mine.getByRole('button', { name: pageA, exact: true }).click();
+    await edit(page, 'Другой проект');
+    await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+    await expect(page.getByTestId('storage-status')).toHaveText('Сохранено');
+    await page.getByRole('button', { name: 'К Workspace' }).click();
+  }
+  await docs.getByRole('button', { name: pageA, exact: true }).click();
+  await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+  return { ids, strip, docs };
+}
+
+async function openSitePreview(page: Page) {
+  await page.getByRole('navigation', { name: 'Страницы проекта' }).getByRole('button', { name: 'Структура сайта' }).click();
+  await page.getByRole('button', { name: 'Preview сайта', exact: true }).click();
+  const preview = page.getByRole('region', { name: 'Preview сайта' });
+  await expect(preview.locator('article').getByRole('heading', { name: pageA, exact: true })).toBeVisible();
+  return preview;
+}
+
+async function holdNavigationRead(page: Page, documentId: string, failure = false) {
+  let release = () => {}, started = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const dispatched = new Promise<void>(resolve => { started = resolve; });
+  const matches = (request: { url(): string; postDataJSON(): { documentId?: string } }) =>
+    request.url().endsWith(navigationRead) && request.postDataJSON().documentId === documentId;
+  const pattern = '**' + navigationRead;
+  let intercepted = false;
+  await page.route(pattern, async route => {
+    if (intercepted || !matches(route.request())) { await route.fallback(); return; }
+    intercepted = true;
+    started();
+    await gate;
+    if (failure) await route.fulfill({ status: 503, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY', outcome: 'NOT_ADMITTED' } });
+    else await route.continue();
+  });
+  return { dispatched, release, matches, async finish() {
+    const response = page.waitForResponse(r => matches(r.request()));
+    release();
+    const completed = await response;
+    await completed.finished();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    return completed.status();
+  } };
+}
+
+for (const failure of [false, true]) {
+  test('navigation race: late B ' + (failure ? 'failure' : 'success') + ' leaves Preview C selected', async ({ page }, info) => {
+    const children: Instance[] = [];
+    try {
+      const server = await start(children);
+      const { ids, strip } = await navigationSite(page, server);
+      await edit(page, 'Применённый заголовок A');
+      await page.getByLabel(/^Основной текст/).fill('Неприменённый текст A · 😀');
+      const preview = await openSitePreview(page);
+      await preview.getByRole('link', { name: pageB, exact: true }).click();
+      await expect(preview.locator('article').getByRole('heading', { name: pageB, exact: true })).toBeVisible();
+      const editPreview = preview.getByRole('button', { name: 'Редактировать эту страницу' });
+      const late = await holdNavigationRead(page, ids[pageB], failure);
+      let writes = 0;
+      page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v1')) writes++; });
+      try {
+        await editPreview.press('Enter');
+        await late.dispatched;
+        await preview.getByRole('link', { name: pageC, exact: true }).click();
+        await expect(preview.locator('article').getByRole('heading', { name: pageC, exact: true })).toBeVisible();
+        expect(await late.finish()).toBe(failure ? 503 : 200);
+        await evidence(page, info, failure ? 'late-B-failure' : 'late-B-success');
+        await expect(preview.locator('article').getByRole('heading', { name: pageC, exact: true })).toBeVisible();
+        await expect(page.getByTestId('storage-status')).toHaveCount(0);
+        expect(writes).toBe(0);
+        await editPreview.press('Enter');
+        await expect(strip.getByRole('button', { name: pageC, exact: true })).toHaveAttribute('aria-current', 'page');
+        await edit(page, 'Сохраняется только страница C');
+        const response = page.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+        await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+        const committed = (await (await response).json()).result.receipt;
+        expect(committed.document.documentId).toBe(ids[pageC]);
+        expect(writes).toBe(1);
+        await strip.getByRole('button', { name: pageA, exact: true }).click();
+        await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Hero', exact: true }).press('Enter');
+        await expect(page.getByLabel(/^Заголовок/)).toHaveValue('Применённый заголовок A');
+        await expect(page.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст A · 😀');
+      } finally { late.release(); }
+    } finally { await cleanup(children); }
+  });
+}
+
+test('navigation race: A → B → C accepts responses in reverse order', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids, strip } = await navigationSite(page, server);
+    const slowB = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await slowB.dispatched;
+      const slowC = await holdNavigationRead(page, ids[pageC]);
+      try {
+        await strip.getByRole('button', { name: pageC, exact: true }).click();
+        await slowC.dispatched;
+        expect(await slowC.finish()).toBe(200);
+        await expect(strip.getByRole('button', { name: pageC, exact: true })).toHaveAttribute('aria-current', 'page');
+        const savedStatus = await page.getByTestId('storage-status').textContent();
+        expect(await slowB.finish()).toBe(200);
+        await expect(strip.getByRole('button', { name: pageC, exact: true })).toHaveAttribute('aria-current', 'page');
+        await expect(page.getByTestId('storage-status')).toHaveText(savedStatus!);
+      } finally { slowC.release(); }
+    } finally { slowB.release(); }
+  } finally { await cleanup(children); }
+});
+
+test('navigation race: leaving for another project discards a pending page response', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids, docs, strip } = await navigationSite(page, server, true);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await page.getByRole('button', { name: 'К Workspace', exact: true }).click();
+      await docs.getByRole('button', { name: 'Другой проект', exact: true }).click();
+      await expect(page.getByRole('heading', { level: 1, name: 'Другой проект' })).toBeVisible();
+      expect(await late.finish()).toBe(200);
+      await expect(page.getByRole('heading', { level: 1, name: 'Другой проект' })).toBeVisible();
+      await expect(strip.getByRole('button', { name: pageB, exact: true })).toHaveCount(0);
+      await page.getByText('Подтверждённая ревизия', { exact: true }).click();
+      const ref = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(ref.documentId).toBe(ids.other);
+      expect(ref.revision.projectId).toBe(ids.otherProject);
+    } finally { late.release(); }
+  } finally { await cleanup(children); }
+});
+
+test('navigation race: a current expired session requires reauthorization before opening the page', async ({ page }) => {
+  const pilot = await expiredPilot();
+  try {
+    const { ids, strip } = await navigationSite(page, pilot.instance);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await pilot.expire();
+      expect(await late.finish()).toBe(401);
+      await expect(page.getByTestId('storage-status')).toContainText('Сессия недействительна');
+      await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await expect(strip.getByRole('button', { name: pageB, exact: true })).toHaveAttribute('aria-current', 'page');
+    } finally { late.release(); }
+  } finally { await pilot.close(); }
+});
+
+
+test('navigation race: changing the editor mode keeps the current document when B replies', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids, strip } = await navigationSite(page, server);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await page.getByRole('button', { name: 'Preview', exact: true }).click();
+      await expect(page.getByRole('region', { name: 'Preview WebPage' })).toBeVisible();
+      expect(await late.finish()).toBe(200);
+      await expect(page.getByRole('region', { name: 'Preview WebPage' })).toBeVisible();
+      await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+    } finally { late.release(); }
+  } finally { await cleanup(children); }
+});
+
+test('navigation race: an obsolete session failure cannot replace the result of reauthorization', async ({ page }) => {
+  const pilot = await expiredPilot();
+  try {
+    const { ids, strip } = await navigationSite(page, pilot.instance);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await pilot.expire();
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      expect(await late.finish()).toBe(401);
+      await expect(page.getByTestId('storage-status')).toHaveText('Открыта подтверждённая ревизия');
+      await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await expect(strip.getByRole('button', { name: pageB, exact: true })).toHaveAttribute('aria-current', 'page');
+    } finally { late.release(); }
+  } finally { await pilot.close(); }
+});
+
+
+const recoveryCreate = 'create-web-page-project-v1';
+const recoveryAddPage = 'add-web-page-document-v1';
+
+async function loseCommittedReceipt(page: Page, operation: string, action: Locator) {
+  const commands: Array<string | null> = [], checks: Array<string | null> = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/commands/' + operation)) commands.push(request.postData());
+    if (request.url().endsWith('/status/' + operation)) checks.push(request.postData());
+  });
+  let commitTime = 0, revision = '', documentId = '';
+  await page.route('**/commands/' + operation, async route => {
+    const response = await route.fetch({ maxRetries: 0 });
+    expect(response.status()).toBe(200);
+    const { result } = await response.json();
+    expect(result.kind).toBe('committed');
+    revision = result.receipt.revision.id;
+    documentId = result.receipt.document.documentId;
+    commitTime = performance.now();
+    await route.abort('failed');
+  }, { times: 1 });
+  await action.click();
+  await expect(page.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+  expect(revision).not.toBe('');
+  expect(documentId).not.toBe('');
+
+  return {
+    commands, checks, revision, documentId,
+    async check(expectedStatus: 401 | 410) {
+      const response = page.waitForResponse(r => r.url().endsWith('/status/' + operation));
+      await page.getByRole('button', { name: 'Проверить receipt' }).click();
+      const reply = await response;
+      expect(reply.status()).toBe(expectedStatus);
+      if (expectedStatus === 410) {
+        const { result } = await reply.json();
+        expect(result.kind).toBe('receipt-expired');
+        expect(result.receipt).toBeUndefined();
+      }
+    },
+    async waitForDeadline() {
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, 65_100 - (performance.now() - commitTime))));
+      const elapsed = performance.now() - commitTime;
+      expect(elapsed).toBeGreaterThanOrEqual(65_000);
+      return elapsed;
+    },
+  };
+}
+
+for (const authFirst of [false, true]) {
+  test(`recovery lifecycle keeps both Inspector versions via ${authFirst ? '401 then 410' : '410 then 401'}`, async ({ page }, info) => {
+    test.setTimeout(115_000);
+    const pilot = await expiredPilot();
+    try {
+      await enter(page, pilot.instance);
+      await create(page);
+      const pages = page.getByRole('navigation', { name: 'Страницы проекта' });
+      const add = pages.getByRole('button', { name: 'Добавить страницу' });
+      const a = 'День открытых мастерских', b = 'Вторая страница события';
+      const workspace = page.getByRole('button', { name: 'К Workspace', exact: true });
+      const documents = page.getByRole('region', { name: 'Мои документы' });
+      const recover = page.getByRole('button', { name: 'К моим документам', exact: true });
+      await add.click();
+      await expect(pages.getByRole('button', { name: b, exact: true })).toHaveAttribute('aria-current', 'page');
+      await workspace.click();
+      await documents.getByRole('button', { name: a, exact: true }).click();
+      await expect(pages.getByRole('button', { name: a, exact: true })).toHaveAttribute('aria-current', 'page');
+      const applied = 'Применённый текст · 😀', draft = 'Неприменённый текст · 🧭';
+      await edit(page, 'Применённый заголовок', applied);
+      await page.getByLabel(/^Основной текст/).fill(draft);
+
+      const lost = await loseCommittedReceipt(page, recoveryAddPage, add);
+      const elapsed = await lost.waitForDeadline();
+      if (!authFirst) {
+        await lost.check(410);
+        await expect(recover).toBeEnabled();
+      }
+      await pilot.expire();
+      if (authFirst) {
+        await lost.check(401);
+      } else {
+        const denied = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1'));
+        await pages.getByRole('button', { name: b, exact: true }).click();
+        expect((await denied).status()).toBe(401);
+      }
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      if (authFirst) await lost.check(410);
+
+      await expect(page.getByLabel(/^Основной текст/)).toHaveValue(draft);
+      const recoveryAvailable = (await recover.count()) === 1 && await recover.isEnabled();
+      expect.soft(recoveryAvailable, 'Receipt recovery must survive replacement of the session').toBe(true);
+      expect.soft(await add.isDisabled(), 'Adding a page must remain blocked').toBe(true);
+      let copy: Awaited<ReturnType<Page['getByLabel']>>;
+      if (recoveryAvailable) {
+        await recover.click();
+        const recovery = page.getByRole('region', { name: 'Правки после истечения receipt' });
+        await recovery.locator('summary').click();
+        copy = recovery.getByLabel('Правки для ручного копирования');
+      } else {
+        // Capture the former Workspace fallback for the before run.
+        await workspace.click();
+        copy = page.getByLabel('Правки для ручного копирования');
+      }
+      const [entry] = JSON.parse(await copy.inputValue());
+      writeFileSync(info.outputPath('receipt-order.json'), JSON.stringify({
+        elapsed, authFirst, recoveryAvailable, commands: lost.commands.length, checks: lost.checks.length,
+        applied: entry.applied?.hero?.body?.text, draft: entry.draft?.hero?.body ?? entry.hero?.body,
+      }, null, 2));
+      expect.soft(entry.applied?.hero?.body?.text).toBe(applied);
+      expect(entry.draft?.hero?.body ?? entry.hero.body).toBe(draft);
+      if (recoveryAvailable) {
+        const added = documents.getByRole('button', { name: 'Страница события 3', exact: true });
+        await expect(added).toHaveCount(1);
+        const read = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1') && r.status() === 200);
+        await added.click();
+        expect((await read).request().postDataJSON()).toMatchObject({ documentId: lost.documentId, revision: { id: lost.revision } });
+        await expect(page.getByRole('region', { name: 'Правки после истечения receipt' })).toBeVisible();
+      }
+      expect(lost.commands).toHaveLength(1);
+      expect(lost.checks).toEqual(authFirst ? [lost.commands[0], lost.commands[0]] : [lost.commands[0]]);
+    } finally { await pilot.close(); }
+  });
+}
+
+for (const authFirst of [false, true]) {
+  test(`operation recovery identity blocks Create via ${authFirst ? '401 then 410' : '410 then 401'}`, async ({ page }, info) => {
+    test.setTimeout(120_000);
+    const pilot = await expiredPilot();
+    try {
+      await enter(page, pilot.instance);
+      await create(page);
+      const original = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      const existing = 'Другой проект';
+      await edit(page, existing);
+      await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+      await expect(page.getByTestId('storage-status')).toHaveText('Сохранено');
+      const workspace = page.getByRole('button', { name: 'К Workspace', exact: true });
+      await workspace.click();
+      const documents = page.getByRole('region', { name: 'Мои документы' });
+      const other = documents.getByRole('button', { name: existing, exact: true });
+      const created = documents.getByRole('button', { name: 'День открытых мастерских', exact: true });
+      const createButton = page.getByRole('button', { name: 'Создать проект сайта', exact: true });
+      await expect(other).toBeVisible();
+      const lost = await loseCommittedReceipt(page, recoveryCreate, createButton);
+      const elapsed = await lost.waitForDeadline();
+      if (!authFirst) await lost.check(410);
+      await pilot.expire();
+      if (authFirst) {
+        await lost.check(401);
+      } else {
+        const denied = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1'));
+        await other.click();
+        expect((await denied).status()).toBe(401);
+      }
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия Workspace обновлена.')).toBeVisible();
+      if (authFirst) await lost.check(410);
+      await expect(createButton).toBeDisabled();
+
+      if (authFirst) {
+        await page.getByText('Открыть историческую ревизию', { exact: true }).click();
+        await page.getByLabel('Ссылка на ревизию').fill(JSON.stringify(original));
+        await page.getByRole('button', { name: 'Открыть ревизию', exact: true }).click();
+      } else await other.click();
+      await expect(page.getByTestId('pilot-revision')).not.toBeEmpty();
+      const opened = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(opened.documentId).toBe(original.documentId);
+      expect(opened.revision.id === original.revision.id).toBe(authFirst);
+      await workspace.click();
+      const blocked = await createButton.isDisabled();
+      if (!blocked) {
+        // An explicit retry on the baseline demonstrates duplication.
+        await createButton.click();
+        await expect(created).toHaveCount(2);
+      }
+      writeFileSync(info.outputPath('operation-identity.json'), JSON.stringify({
+        elapsed, authFirst, blocked, writes: lost.commands.length, createdProjects: await created.count(),
+      }, null, 2));
+      expect(blocked, 'Opening another project or a historical revision must not resolve recovery').toBe(true);
+
+      await expect(created).toHaveCount(1);
+      await created.click();
+      await expect(page.getByTestId('pilot-revision')).not.toBeEmpty();
+      const current = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(current).toMatchObject({ documentId: lost.documentId, revision: { id: lost.revision } });
+      await workspace.click();
+      await expect(createButton).toBeDisabled();
+
+      const reconcile = page.getByRole('button', { name: 'Сверить исходную операцию', exact: true });
+      const path = '/recovery/' + recoveryCreate;
+      await page.route('**' + path, route => route.fulfill({ status: 503 }), { times: 1 });
+      await reconcile.click();
+      await expect(page.getByText('Не удалось подтвердить исходную операцию. Повторите сверку.')).toBeVisible();
+      await expect(createButton).toBeDisabled();
+      const response = page.waitForResponse(r => r.url().endsWith(path));
+      await reconcile.click();
+      const proof = await response;
+      expect(proof.status()).toBe(200);
+      expect(proof.request().postData()).toBe(lost.commands[0]);
+      const proofResult = (await proof.json()).result;
+      expect(proofResult).toMatchObject({ kind: 'operation-recovered', receipt: {
+        document: { documentId: lost.documentId }, revision: { id: lost.revision, projectId: current.revision.projectId },
+      } });
+      await expect(page.getByText(/Исходная операция подтверждена/)).toBeVisible();
+      await page.setViewportSize({ width: 320, height: 800 });
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+      await expect(created).toHaveCount(1);
+      await expect(createButton).toBeEnabled();
+      expect(lost.commands).toHaveLength(1);
+      expect(lost.checks).toEqual(authFirst ? [lost.commands[0], lost.commands[0]] : [lost.commands[0]]);
+      writeFileSync(info.outputPath('operation-identity.json'), JSON.stringify({
+        elapsed, authFirst, blocked, temporaryStatus: 503, writes: lost.commands.length, createdProjects: await created.count(),
+        proof: { operationId: proofResult.operationId, projectId: current.revision.projectId, documentId: lost.documentId, revision: lost.revision },
+      }, null, 2));
+    } finally { await pilot.close(); }
+  });
+}
+
+
+for (const authFirst of [false, true]) {
+  test(`Unified Workspace keeps Operation Recovery for Create via ${authFirst ? '401 then 410' : '410 then 401'}`, async ({page}, info) => {
+    test.setTimeout(120_000);
+    const pilot = await expiredPilot(adoptionFlags);
+    try {
+      await enter(page, pilot.instance);
+      const unrelated = 'Независимый сайт';
+      const target = 'Проект с потерянным ответом';
+      await createAdopted(page, unrelated);
+      await openAdopted(page, unrelated).click();
+      const studio = visibleStudio(page);
+      const back = studio.getByRole('button', { name: 'К Workspace', exact: true });
+      await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+      const original = await studio.getByLabel('Ссылка на ревизию').inputValue();
+      await edit(page, 'Независимый сайт · новая ревизия');
+      await studio.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+      await expect(studio.getByTestId('storage-status')).toHaveText('Сохранено');
+      await studio.getByRole('button', { name: 'Закрыть Studio проекта' }).click();
+
+      const lib = libraryMain(page);
+      const create = lib.getByRole('button', { name: 'Создать проект', exact: true });
+      await create.first().click();
+      const dialog = page.getByRole('dialog', { name: 'Создать проект' });
+      await dialog.getByLabel('Заголовок первой страницы').fill(target);
+      const lost = await loseCommittedReceipt(page, recoveryCreate, dialog.getByRole('button', { name: 'Создать сайт' }));
+      const elapsed = await lost.waitForDeadline();
+      if (!authFirst) await lost.check(410);
+      await pilot.expire();
+      if (authFirst) {
+        await lost.check(401);
+        await lib.getByText('Повторная авторизация', { exact: true }).click();
+        await reauthorize(page, pilot.instance, 'foreignCode');
+        await expect(lib.getByText('Сессию для этого Workspace подтвердить не удалось.')).toBeVisible();
+        await reauthorize(page, pilot.instance);
+        await expect(lib.getByRole('button', { name: 'Проверить receipt' })).toBeEnabled();
+        await lost.check(410);
+      } else {
+        const card = lib.getByRole('button', {name: /^Открыть проект Независимый сайт/});
+        const denied = page.waitForResponse(r => r.url().endsWith(navigationRead)
+          && r.request().postDataJSON().documentId === JSON.parse(original).documentId && r.status() === 401);
+        await card.click();
+        expect((await denied).status()).toBe(401);
+        await studio.getByText('Повторная авторизация', { exact: true }).click();
+        await reauthorize(page, pilot.instance);
+        const retryOpen = studio.getByRole('button', { name: 'Повторить открытие' });
+        await expect(retryOpen).toBeEnabled();
+        await retryOpen.press('Enter');
+        await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+        await expect(studio.getByLabel('Ссылка на ревизию')).not.toHaveValue(original);
+        await studio.getByRole('button', { name: 'Закрыть Studio проекта' }).click();
+      }
+      await expect(create.first()).toBeDisabled();
+      await lib.getByText('Открыть историческую ревизию', { exact: true }).click();
+      await lib.getByLabel('Ссылка на ревизию').fill(original);
+      await lib.getByRole('button', { name: 'Открыть ревизию', exact: true }).press('Enter');
+      await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(original);
+      await back.click();
+      await expect(create.first()).toBeDisabled();
+      await openAdopted(page, target).click();
+      await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+      const current = JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue());
+      expect(current).toMatchObject({ documentId: lost.documentId, revision: { id: lost.revision } });
+      await back.click();
+      await expect(create.first()).toBeDisabled();
+
+      const verify = lib.getByRole('button', { name: 'Сверить исходную операцию' });
+      const endpoint = '/recovery/' + recoveryCreate;
+      await page.route('**' + endpoint, route => route.fulfill({ status: 503 }), { times: 1 });
+      await verify.press('Enter');
+      await expect(lib.getByText('Не удалось подтвердить исходную операцию. Повторите сверку.')).toBeVisible();
+      await expect(create.first()).toBeDisabled();
+      const result = page.waitForResponse(r => r.url().endsWith(endpoint));
+      await verify.press('Enter');
+      const response = await result;
+      expect(response.status()).toBe(200);
+      expect(response.request().postData()).toBe(lost.commands[0]);
+      expect((await response.json()).result).toMatchObject({ kind:'operation-recovered', receipt: {
+        document: { documentId: lost.documentId }, revision: { projectId:current.revision.projectId, id:lost.revision },
+      } });
+      await expect(lib.getByText(/Исходная операция подтверждена/)).toBeFocused();
+      await page.setViewportSize({width:320,height:800});
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+      await expect(create.first()).toBeEnabled();
+      await expect(openAdopted(page,target)).toHaveCount(1);
+      expect(lost.commands).toHaveLength(1);
+      expect(lost.checks).toEqual(authFirst ? [lost.commands[0], lost.commands[0]] : [lost.commands[0]]);
+      writeFileSync(info.outputPath('workspace-operation-identity.json'), JSON.stringify({
+        elapsed, authFirst, writes:lost.commands.length, created:1, result:current,
+      }, null, 2));
+    } finally { await pilot.close(); }
+  });
+}

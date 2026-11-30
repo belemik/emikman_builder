@@ -169,15 +169,15 @@ export async function startCTestHttp(options:CTestOptions={}) {
    else if(req.method==='POST'){
     const match=web
      ? (workspace
-       ? /^\/c-test\/web-page\/v2\/(commands|status)\/([a-z0-9-]+)$/.exec(target)
+       ? /^\/c-test\/web-page\/v2\/(commands|status|recovery)\/([a-z0-9-]+)$/.exec(target)
        : /^\/c-test\/web-page\/v1\/(commands|status)\/([a-z0-9-]+)$/.exec(target))
      : /^\/c-test\/v1\/(commands|status)\/([a-z-]+)$/.exec(target);
     if(!match)cFail(400,'C_TARGET');
     let decoder:string=PROJECT_INGEST_TEST_PROFILE.id;
-    mode=match[1]==='status'?'reconcile':'command';
+    mode=match[1]==='recovery'?'recover':match[1]==='status'?'reconcile':'command';
     if(web){
      if(!isCWebOperation(match[2],workspace,site,components))cFail(400,'C_TARGET');
-     operation=match[2];if(mode==='reconcile'&&!isCWebWrite(operation))cFail(400,'C_OPERATION');
+     operation=match[2];if(mode!=='command'&&!isCWebWrite(operation))cFail(400,'C_OPERATION');
      browserWrite=Boolean(browserAccess)&&mode==='command'&&isCWebWrite(operation);
      decoder=webDecoder(operation)??decoder;
     }else{
@@ -223,7 +223,7 @@ export async function startCTestHttp(options:CTestOptions={}) {
    // A grant and current session key remain local; a B result itself is not delivery authority.
    const authority=operation===ADD_WEB_PAGE_DOCUMENT?webRepositoryOperation(operation):operation;
    const delivery=boundary.authorize(captured.principal,authority,reply.refs,'dispatch');if(delivery.kind!=='test-authorized')cFail(401,'C_SESSION');
-   const receipt=web&&result.kind==='committed'&&cRecord(result.receipt)?result.receipt:null;
+   const receipt=web&&(result.kind==='committed'||result.kind==='operation-recovered')&&cRecord(result.receipt)?result.receipt:null;
    const resourceDeliveries: (typeof delivery.delivery)[]=[];
    function bindRevision(revision: unknown, projectId: unknown) {
     if(typeof projectId!=='string'||!cRecord(revision)||revision.projectId!==projectId||typeof revision.id!=='string')cFail(503,'C_INTERNAL');

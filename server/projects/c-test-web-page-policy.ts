@@ -1,5 +1,5 @@
 import {
-  ADD_WEB_PAGE_DOCUMENT, CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, SAVE_COMPONENT_PAGE, webPageCommandVersion,
+  ADD_WEB_PAGE_DOCUMENT, CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, SAVE_COMPONENT_PAGE, hasWebStudioReceiptDeadline, webPageCommandVersion,
 } from '../../src/projects/web-page-repository.dto';
 import { SITE_READ, SITE_WRITE } from '../../src/projects/site-manifest.dto';
 import { SHELL_WRITE } from '../../src/projects/site-shell.dto';
@@ -25,7 +25,8 @@ export function webDecoder(op: CWebOperation) {
 }
 
 export function isCWebJob(operation: unknown, mode: unknown, workspace: boolean, site: boolean, components: boolean): boolean {
-  return isCWebOperation(operation, workspace, site, components) && (mode === 'command' || mode === 'reconcile' && isCWebWrite(operation));
+  return isCWebOperation(operation, workspace, site, components) && (mode === 'command' || mode === 'reconcile' && isCWebWrite(operation)
+    || mode === 'recover' && workspace && hasWebStudioReceiptDeadline(operation));
 }
 
 export const isCFault = (fault: unknown): fault is CJob['fault'] =>

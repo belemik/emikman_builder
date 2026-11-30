@@ -5,10 +5,14 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import example from '../design-system/examples/screen.v3.json';
+import jsonSchema from '../design-system/screen.schema.json';
+import { DS_TEXT_MAX_CODE_POINTS } from '../src/design-system/text-length';
+import { prepareRender } from '../src/renderer/prepare';
 import { catalog, tokens } from '../src/design-system/catalog.generated';
 import { registry } from '../src/registry';
 import { createElement } from '../src/canvas/model';
 import { libraryNode } from '../src/renderer/library-capabilities';
+import matrix from '../design-system/library-matrix.json';
 import { verifiedTokens } from '../src/tokens';
 import librarySeed from '../tokens.sprint05.seed.json';
 import rendererSeed from '../tokens.renderer.seed.json';
@@ -20,7 +24,9 @@ function valid<T>(r: { valid: true; value: T } | { valid: false }): T { assert.e
 test('contract catalog exactly matches current Canvas registry and all verified tokens', () => {
   assert.deepEqual(catalog, registry); assert.deepEqual(tokens, { ...verifiedTokens, ...rendererSeed.tokens, ...librarySeed.tokens });
   assert.ok(Object.isFrozen(catalog)); assert.ok(Object.isFrozen(catalog[0].variantProps.size.values)); assert.ok(Object.isFrozen(tokens['surface/primary/default']));
-  assert.equal(catalog.length, 15); assert.equal(Object.keys(tokens).length, 57);
+  assert.equal(catalog.length, 17); assert.equal(Object.keys(tokens).length, 57);
+  assert.deepEqual(catalog.find(entry => entry.id === 'textarea')?.verifiedVariants, matrix.textarea);
+  assert.deepEqual(catalog.find(entry => entry.id === 'button-icon')?.verifiedVariants, matrix['button-icon']);
   valid(validateScreen(screen()));
 });
 test('all reviewed prop values pass component metadata validation', () => {
@@ -34,6 +40,35 @@ test('all reviewed prop values pass component metadata validation', () => {
     }
   }
 });
+test('Screen v3, strict rendering and storage keep string limits in Unicode code points', () => {
+  assert.equal(jsonSchema.$defs.textarea.properties.editorProps.properties.value.maxLength, DS_TEXT_MAX_CODE_POINTS);
+  const textarea = createElement('textarea');
+  for (const [text, accepted] of [
+    ['a'.repeat(1999), true], ['a'.repeat(2000), true], ['a'.repeat(2001), false],
+    ['😀'.repeat(1001), true], ['😀'.repeat(1999), true], ['😀'.repeat(2000), true], ['😀'.repeat(2001), false],
+    ['😀'.repeat(1994) + 'E\u0301\n字👩‍💻', false],
+    ['😀'.repeat(1993) + 'E\u0301\n字👩‍💻', true],
+    ['Первая строка\n😀\nТретья строка', true],
+  ] as const) {
+    const document = { ...screen(), elements: [{ ...textarea, editorProps: { ...textarea.editorProps, value: text } }] };
+    const actual = validateScreen(document);
+    assert.equal(actual.valid, accepted);
+    assert.equal(prepareRender(document).valid, accepted);
+    if (accepted) {
+      assert.equal(parseDocument(JSON.stringify(document)).elements[0].editorProps.value, text);
+    } else {
+      assert.ok(!actual.valid && actual.errors.some(issue => issue.code === 'PROP_VALUE' && issue.path === '/elements/0/editorProps/value'));
+      assert.throws(() => parseDocument(JSON.stringify(document)), /PROP_VALUE/u);
+    }
+  }
+  const button = createElement('button');
+  assert.equal(validateComponent({ ...button, editorProps: { ...button.editorProps, label: '😀'.repeat(2000) } }).valid, true);
+  assert.equal(validateComponent({ ...button, editorProps: { ...button.editorProps, label: '😀'.repeat(2001) } }).valid, false);
+  const select = createElement('select');
+  const option = '😀'.repeat(2000);
+  assert.equal(validateComponent({ ...select, editorProps: { ...select.editorProps, optionsText: option }, interactionState: { selectedValue: option } }).valid, true);
+});
+
 test('unknown components, variants, props, styles, children and HTML extensions fail closed', () => {
   const base = example.elements[0];
   for (const element of [

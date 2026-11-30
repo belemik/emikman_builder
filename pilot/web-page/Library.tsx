@@ -33,13 +33,13 @@ export type StudioActivity = { dirty:boolean; protectedWork:boolean; busy:boolea
 export type LibraryReceipt = { revision:Confirmed['revision']; firstDocument?:string; date:number };
 type Props = {
   token:string; documents:readonly Doc[]; listState:'idle'|'loading'|'ready'|'error'; truncated:boolean;
-  busy:boolean; refresh:()=>void; feedback:ReactNode; create:(name:string)=>boolean; signOut:()=>void;
+  busy:boolean; createBlocked:boolean; refresh:()=>void; feedback:ReactNode; create:(name:string)=>boolean; signOut:()=>void;
   receipt?:LibraryReceipt;
   studio:(target:StudioTarget,visible:boolean,projectName:string,back:()=>void,close:()=>void,
     report:(id:string,activity:StudioActivity)=>void,acknowledge:(receipt:LibraryReceipt)=>void)=>ReactNode;
 };
 
-export function Library({token,documents,listState,truncated,busy,refresh,feedback,create,signOut,receipt,studio}:Props){
+export function Library({token,documents,listState,truncated,busy,createBlocked,refresh,feedback,create,signOut,receipt,studio}:Props){
  const [section,S]=useState('Главная'),[drawer,D]=useState(false),[dialog,M]=useState(''),[menu,K]=useState(''),[name,N]=useState('');
  const [query,Q]=useState(''),[sort,T]=useState('name'),[filter,F]=useState('all'),[prefs,P]=useState(blank);
  const [brief,B]=useState(''),[sent,U]=useState<string[]>([]),[active,A]=useState(''),[tabs,H]=useState<Record<string,StudioTarget>>({});
@@ -93,7 +93,7 @@ export function Library({token,documents,listState,truncated,busy,refresh,feedba
        ? old : {...old,[id]:next};
    });
  },[]);
- const protectedWork=busy||Object.values(activity).some(item=>item.protectedWork)||!!brief.trim()||sent.length>0;
+ const protectedWork=busy||createBlocked||Object.values(activity).some(item=>item.protectedWork)||!!brief.trim()||sent.length>0;
  useEffect(()=>{
    if(!protectedWork)return;
    const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue=''};
@@ -110,7 +110,10 @@ export function Library({token,documents,listState,truncated,busy,refresh,feedba
    H(old=>old[id]?old:{...old,[id]:target});
    P(old=>({...old,seen:{...old.seen,[id]:Date.now()}}));
    A(id);K('');
-   requestAnimationFrame(()=>document.getElementById('studio-'+id)?.querySelector<HTMLElement>('h1')?.focus());
+   requestAnimationFrame(()=>{
+     const host=document.getElementById('studio-'+id);
+     if(host && !host.hidden && !host.contains(document.activeElement)) host.querySelector<HTMLElement>('h1')?.focus();
+   });
  }
  function open(doc:Doc){openTarget({locator:doc,doc,view:'editor',title:doc.title})}
  function openHistorical(event:FormEvent){
@@ -159,11 +162,13 @@ export function Library({token,documents,listState,truncated,busy,refresh,feedba
  <span className="lib-date">{prefs.modified[id]?.revision===doc.revision.id?'Запись подтверждена в этой вкладке · '+date(prefs.modified[id].date):'Дата изменения неизвестна'}</span></span></button>
  <div className="lib-more"><button className="lib-dots" aria-label={'Действия проекта '+title} aria-expanded={menu===id} onClick={e=>{menuTrigger.current=e.currentTarget;K(menu===id?'':id)}}>···</button>
  {menu===id&&<div className="lib-pop"><button onClick={()=>open(doc)}>Открыть в Studio</button><button onClick={()=>{N(title);M('rename:'+id);K('')}}>Назвать в библиотеке</button><button onClick={()=>star(id)}>{fav?'Убрать из избранного':'В избранное'}</button></div>}</div></article>})}</div>;
+ const canCreate = !busy && !createBlocked;
  const isHome=section==='Главная', isLibrary=['Все проекты','Мои проекты','Избранное','Недавние'].includes(section);
  return <><div className="lib-frame" hidden={!!active}>
  <aside className="lib-side"><div className="lib-brand"><BrandMark/>ЗАРЯ</div><nav aria-label="Рабочее пространство">{navItems}</nav></aside>
- <main className="lib-main"><header className="lib-bar"><button className="lib-menu-btn z-button" aria-label="Открыть навигацию" onClick={()=>D(true)}><Glyph name="panel"/></button><span>Workspace <b>/</b> {section}</span><div><ThemeSelect/><button className="z-button z-primary" onClick={()=>{N('');setCreateError(false);M('create')}}><Glyph name="plus"/>Создать проект</button></div></header>
+ <main className="lib-main"><header className="lib-bar"><button className="lib-menu-btn z-button" aria-label="Открыть навигацию" onClick={()=>D(true)}><Glyph name="panel"/></button><span>Workspace <b>/</b> {section}</span><div><ThemeSelect/><button className="z-button z-primary" disabled={!canCreate} onClick={()=>{N('');setCreateError(false);M('create')}}><Glyph name="plus"/>Создать проект</button></div></header>
  <div className="lib-body"><h1 ref={focusHeading} tabIndex={-1}>{isHome?'С чего начнём?':section}</h1>
+ {feedback}
  {Object.keys(tabs).length>0&&<section className="lib-open-studios" aria-labelledby={openStudiosTitle}>
    <h2 id={openStudiosTitle}>Открытые Studio</h2>
    <ul>{Object.entries(tabs).map(([id,target])=>{
@@ -190,19 +195,19 @@ export function Library({token,documents,listState,truncated,busy,refresh,feedba
  <div className="lib-switch" role="group" aria-label="Вид библиотеки">{(['grid','list'] as const).map(v=><button key={v} aria-label={v==='grid'?'Сетка':'Список'} aria-pressed={prefs.view===v} onClick={()=>P(p=>({...p,view:v}))}><Glyph name={v}/></button>)}</div></div>}
  {(isHome||isLibrary)&&<>{listState==='loading'?<p role="status">Загружаем проекты…</p>:listState==='error'?<div role="alert">Не удалось загрузить библиотеку. <button onClick={refresh}>Повторить</button></div>:filtered.length?cards(isHome?filtered.slice(0,3):filtered):<div className="lib-empty"><Glyph name="folder"/><h2>{query||filter!=='all'?'Совпадений нет':section==='Избранное'?'Пока нет избранных проектов':section==='Недавние'?'Здесь будут открытые вами проекты':'Пока нет проектов'}</h2>
  <p>{query||filter!=='all'?'Измените запрос или сбросьте фильтры.':section==='Избранное'?'Добавьте проект через меню карточки.':section==='Недавние'?'Откройте проект из библиотеки.':'Начните с сайта со стартовой страницей.'}</p>
- <button className="z-button" onClick={()=>{if(query||filter!=='all'){Q('');F('all')}else if(section==='Избранное'||section==='Недавние')go('Все проекты');else{N('');setCreateError(false);M('create')}}}>{query||filter!=='all'?'Сбросить фильтры':section==='Избранное'||section==='Недавние'?'Все проекты':'Создать проект'}</button></div>}
+ <button className="z-button" disabled={!query && filter==='all' && section!=='Избранное' && section!=='Недавние' && !canCreate} onClick={()=>{if(query||filter!=='all'){Q('');F('all')}else if(section==='Избранное'||section==='Недавние')go('Все проекты');else{N('');setCreateError(false);M('create')}}}>{query||filter!=='all'?'Сбросить фильтры':section==='Избранное'||section==='Недавние'?'Все проекты':'Создать проект'}</button></div>}
  {truncated&&<p role="status">Показана часть документов. Поиск работает по загруженным страницам.</p>}</>}
  {concepts[section]&&<div className="lib-empty"><Glyph name="layers"/><h2>В планах</h2><p>{concepts[section]}</p><button className="z-button" onClick={()=>go('Все проекты')}>К проектам</button></div>}
  {section==='Дизайн-системы'&&<ComponentBoard/>}
- {section==='Настройки'&&<section className="lib-settings"><h2>Оформление</h2><ThemeSelect/><hr/><h2>Синтетическая сессия</h2><p>Избранное, названия карточек и недавние действуют в этой вкладке. Черновики Studio живут в открытой вкладке.</p><button className="z-button" disabled={protectedWork||busy} onClick={signOut}>Выйти из сессии</button>{protectedWork&&<p>Перед выходом завершите работу в открытых Studio или закройте их через подтверждение. Текст на главной можно очистить.</p>}</section>}
+ {section==='Настройки'&&<section className="lib-settings"><h2>Оформление</h2><ThemeSelect/><hr/><h2>Синтетическая сессия</h2><p>Избранное, названия карточек и недавние действуют в этой вкладке. Черновики Studio живут в открытой вкладке.</p><button className="z-button" disabled={protectedWork||busy} onClick={signOut}>Выйти из сессии</button>{protectedWork&&<p>{createBlocked?'Сверьте исходную операцию перед выходом.':'Перед выходом завершите работу в открытых Studio или закройте их через подтверждение. Текст на главной можно очистить.'}</p>}</section>}
  {isLibrary&&<details className="live-reference"><summary>Открыть историческую ревизию</summary><form onSubmit={openHistorical}>
  <label>Ссылка на ревизию<textarea maxLength={1024} value={locatorText} onChange={event=>{setLocatorText(event.target.value);setLocatorError('')}} /></label>
  {locatorError&&<p role="alert">{locatorError}</p>}<button className="z-button" disabled={busy||!locatorText.trim()}>Открыть ревизию</button>
  </form></details>}
- <div role="status">{notice}</div>{feedback}</div></main>
+ <div role="status">{notice}</div></div></main>
  <Modal open={drawer} title="Навигация" onClose={()=>D(false)}><nav className="lib-mobile-nav">{navItems}</nav></Modal>
  <Modal open={dialog.startsWith('rename:')} title="Название в библиотеке" onClose={()=>M('')}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(!name.trim())return;P(p=>({...p,names:{...p.names,[dialog.slice(7)]:name.trim()}}));M('');requestAnimationFrame(()=>menuTrigger.current?.focus())}}><label>Название проекта<input maxLength={100} required value={name} onChange={e=>N(e.target.value)}/></label><p>Отображается в этой вкладке. Заголовки страниц сохраняются отдельно.</p><button className="z-button z-primary" disabled={!name.trim()}>Применить название</button></form></Modal>
- <Modal open={dialog==='create'} title="Создать проект" onClose={()=>M('')}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(!busy&&name.trim()){coverAbort.current?.abort();if(create(name.trim())){M('');go('Мои проекты')}else setCreateError(true)}}}><label>Заголовок первой страницы<input autoComplete="off" required maxLength={100} pattern="[^<>]+" value={name} onChange={e=>{N(e.target.value);setCreateError(false)}} placeholder="Новый сайт"/></label>
- <p>Сайт начнётся со страницы события с этим заголовком.</p>{createError&&<p role="alert">Введите заголовок обычным текстом длиной до 100 символов.</p>}<button type="submit" className="z-button z-primary" disabled={busy||!name.trim()}>Создать сайт</button></form><details className="lib-plans"><summary>Способы создания в планах</summary><ul>{creationPlans.map(x=><li key={x}>{x}</li>)}</ul></details></Modal>
+ <Modal open={dialog==='create'} title="Создать проект" onClose={()=>M('')}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(canCreate&&name.trim()){coverAbort.current?.abort();if(create(name.trim())){M('');go('Мои проекты')}else setCreateError(true)}}}><label>Заголовок первой страницы<input autoComplete="off" required maxLength={100} pattern="[^<>]+" value={name} onChange={e=>{N(e.target.value);setCreateError(false)}} placeholder="Новый сайт"/></label>
+ <p>Сайт начнётся со страницы события с этим заголовком.</p>{createError&&<p role="alert">Введите заголовок обычным текстом длиной до 100 символов.</p>}<button type="submit" className="z-button z-primary" disabled={!canCreate||!name.trim()}>Создать сайт</button></form><details className="lib-plans"><summary>Способы создания в планах</summary><ul>{creationPlans.map(x=><li key={x}>{x}</li>)}</ul></details></Modal>
  </div>{Object.entries(tabs).map(([id,t])=><div key={id} id={'studio-'+id} data-library-session={id} hidden={id!==active} inert={id!==active}>{studio(t,id===active,prefs.names[id]??t.title,back,()=>close(id),report,acknowledge)}</div>)}</>
 }
