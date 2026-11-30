@@ -2481,3 +2481,185 @@ test('navigation race: an obsolete session failure cannot replace the result of 
     } finally { late.release(); }
   } finally { await pilot.close(); }
 });
+
+const recoveryCreate = 'create-web-page-project-v1';
+const recoveryAddPage = 'add-web-page-document-v1';
+
+async function loseCommittedReceipt(page: Page, operation: string, action: Locator) {
+  const commands: Array<string | null> = [], checks: Array<string | null> = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/commands/' + operation)) commands.push(request.postData());
+    if (request.url().endsWith('/status/' + operation)) checks.push(request.postData());
+  });
+  let commitTime = 0, revision = '', documentId = '';
+  await page.route('**/commands/' + operation, async route => {
+    const response = await route.fetch({ maxRetries: 0 });
+    expect(response.status()).toBe(200);
+    const { result } = await response.json();
+    expect(result.kind).toBe('committed');
+    revision = result.receipt.revision.id;
+    documentId = result.receipt.document.documentId;
+    commitTime = performance.now();
+    await route.abort('failed');
+  }, { times: 1 });
+  await action.click();
+  await expect(page.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+  expect(revision).not.toBe('');
+  expect(documentId).not.toBe('');
+
+  return {
+    commands, checks, revision, documentId,
+    async check(expectedStatus: 401 | 410) {
+      const response = page.waitForResponse(r => r.url().endsWith('/status/' + operation));
+      await page.getByRole('button', { name: 'Проверить receipt' }).click();
+      const reply = await response;
+      expect(reply.status()).toBe(expectedStatus);
+      if (expectedStatus === 410) {
+        const { result } = await reply.json();
+        expect(result.kind).toBe('receipt-expired');
+        expect(result.receipt).toBeUndefined();
+      }
+    },
+    async waitForDeadline() {
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, 65_100 - (performance.now() - commitTime))));
+      const elapsed = performance.now() - commitTime;
+      expect(elapsed).toBeGreaterThanOrEqual(65_000);
+      return elapsed;
+    },
+  };
+}
+
+for (const authFirst of [false, true]) {
+  test(`recovery lifecycle keeps both Inspector versions via ${authFirst ? '401 then 410' : '410 then 401'}`, async ({ page }, info) => {
+    test.setTimeout(115_000);
+    const pilot = await expiredPilot();
+    try {
+      await enter(page, pilot.instance);
+      await create(page);
+      const pages = page.getByRole('navigation', { name: 'Страницы проекта' });
+      const add = pages.getByRole('button', { name: 'Добавить страницу' });
+      const a = 'День открытых мастерских', b = 'Вторая страница события';
+      const workspace = page.getByRole('button', { name: 'К Workspace', exact: true });
+      const documents = page.getByRole('region', { name: 'Мои документы' });
+      const recover = page.getByRole('button', { name: 'К моим документам', exact: true });
+      await add.click();
+      await expect(pages.getByRole('button', { name: b, exact: true })).toHaveAttribute('aria-current', 'page');
+      await workspace.click();
+      await documents.getByRole('button', { name: a, exact: true }).click();
+      await expect(pages.getByRole('button', { name: a, exact: true })).toHaveAttribute('aria-current', 'page');
+      const applied = 'Применённый текст · 😀', draft = 'Неприменённый текст · 🧭';
+      await edit(page, 'Применённый заголовок', applied);
+      await page.getByLabel(/^Основной текст/).fill(draft);
+
+      const lost = await loseCommittedReceipt(page, recoveryAddPage, add);
+      const elapsed = await lost.waitForDeadline();
+      if (!authFirst) {
+        await lost.check(410);
+        await expect(recover).toBeEnabled();
+      }
+      await pilot.expire();
+      if (authFirst) {
+        await lost.check(401);
+      } else {
+        const denied = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1'));
+        await pages.getByRole('button', { name: b, exact: true }).click();
+        expect((await denied).status()).toBe(401);
+      }
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      if (authFirst) await lost.check(410);
+
+      await expect(page.getByLabel(/^Основной текст/)).toHaveValue(draft);
+      const recoveryAvailable = (await recover.count()) === 1 && await recover.isEnabled();
+      expect.soft(recoveryAvailable, 'Receipt recovery must survive replacement of the session').toBe(true);
+      expect.soft(await add.isDisabled(), 'Adding a page must remain blocked').toBe(true);
+      let copy: Awaited<ReturnType<Page['getByLabel']>>;
+      if (recoveryAvailable) {
+        await recover.click();
+        const recovery = page.getByRole('region', { name: 'Правки после истечения receipt' });
+        await recovery.locator('summary').click();
+        copy = recovery.getByLabel('Правки для ручного копирования');
+      } else {
+        // Capture the former Workspace fallback for the before run.
+        await workspace.click();
+        copy = page.getByLabel('Правки для ручного копирования');
+      }
+      const [entry] = JSON.parse(await copy.inputValue());
+      writeFileSync(info.outputPath('receipt-order.json'), JSON.stringify({
+        elapsed, authFirst, recoveryAvailable, commands: lost.commands.length, checks: lost.checks.length,
+        applied: entry.applied?.hero?.body?.text, draft: entry.draft?.hero?.body ?? entry.hero?.body,
+      }, null, 2));
+      expect.soft(entry.applied?.hero?.body?.text).toBe(applied);
+      expect(entry.draft?.hero?.body ?? entry.hero.body).toBe(draft);
+      if (recoveryAvailable) {
+        const added = documents.getByRole('button', { name: 'Страница события 3', exact: true });
+        await expect(added).toHaveCount(1);
+        const read = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1') && r.status() === 200);
+        await added.click();
+        expect((await read).request().postDataJSON()).toMatchObject({ documentId: lost.documentId, revision: { id: lost.revision } });
+        await expect(page.getByRole('region', { name: 'Правки после истечения receipt' })).toBeVisible();
+      }
+      expect(lost.commands).toHaveLength(1);
+      expect(lost.checks).toEqual(authFirst ? [lost.commands[0], lost.commands[0]] : [lost.commands[0]]);
+    } finally { await pilot.close(); }
+  });
+}
+
+test('recovery lifecycle guards Workspace Create after 410 then 401 until an owned revision opens', async ({ page }, info) => {
+  test.setTimeout(115_000);
+  const pilot = await expiredPilot();
+  try {
+    await enter(page, pilot.instance);
+    await create(page);
+    await page.getByRole('button', { name: 'К Workspace', exact: true }).click();
+    const documents = page.getByRole('region', { name: 'Мои документы' });
+    const title = 'День открытых мастерских';
+    const cards = documents.getByRole('button', { name: title, exact: true });
+    const createButton = page.getByRole('button', { name: 'Создать проект сайта', exact: true });
+    const refresh = documents.getByRole('button', { name: 'Обновить список', exact: true });
+    await expect(cards).toHaveCount(1);
+    const lost = await loseCommittedReceipt(page, recoveryCreate, createButton);
+    const elapsed = await lost.waitForDeadline();
+    await lost.check(410);
+    await expect(createButton).toBeDisabled();
+
+    await pilot.expire();
+    const denied = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1'));
+    await cards.click();
+    expect((await denied).status()).toBe(401);
+    await page.getByText('Повторная авторизация', { exact: true }).click();
+    await reauthorize(page, pilot.instance);
+    await expect(page.getByText('Сессия Workspace обновлена.')).toBeVisible();
+    await expect(cards).toHaveCount(2);
+    const blocked = await createButton.isDisabled();
+    expect.soft(blocked, 'Create remains blocked after renewed authentication').toBe(true);
+    if (!blocked) {
+      // The exact baseline reproduces a duplicate on an explicit retry.
+      await createButton.click();
+      await expect(cards).toHaveCount(3);
+    } else {
+      await refresh.click();
+      await expect(cards).toHaveCount(2);
+      const read = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1')
+        && r.request().postDataJSON().documentId === lost.documentId && r.status() === 200);
+      for (const card of await cards.all()) {
+        await card.click();
+        await expect(page.getByTestId('pilot-revision')).not.toBeEmpty();
+        const locator = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+        if (locator.documentId === lost.documentId) break;
+        await page.getByRole('button', { name: 'К Workspace', exact: true }).click();
+        await expect(cards).toHaveCount(2);
+      }
+      expect((await read).request().postDataJSON().revision.id).toBe(lost.revision);
+      await page.getByRole('button', { name: 'К Workspace', exact: true }).click();
+      await expect(cards).toHaveCount(2);
+      await expect(createButton).toBeEnabled();
+    }
+    writeFileSync(info.outputPath('receipt-order.json'), JSON.stringify({
+      elapsed, blocked, commands: lost.commands.length, matchingProjectsIncludingExisting: await cards.count(),
+    }, null, 2));
+    expect(lost.commands).toHaveLength(1);
+    expect(lost.checks).toEqual([lost.commands[0]]);
+  } finally { await pilot.close(); }
+});
