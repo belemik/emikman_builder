@@ -272,6 +272,8 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   // The Create form belongs to the Workspace owner in this tab. The root
   // survives same-owner reauthentication and is remounted after sign-out.
   const [createTitle, setCreateTitle] = useState('');
+  const [createAwaitingReauth, setCreateAwaitingReauth] = useState(false);
+  const createReauthSummary = useRef<HTMLElement>(null);
   const referenceId=useId();
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
   const [workspaceRead, setWorkspaceRead] = useState<WebPageDocumentSummary>();
@@ -362,6 +364,9 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const [reauthError, setReauthError] = useState('');
   const [expiredToken, setExpiredToken] = useState<string>();
   const needsReauth = expiredToken === token;
+  useEffect(() => {
+    if (needsReauth && createAwaitingReauth) createReauthSummary.current?.focus();
+  }, [needsReauth, createAwaitingReauth]);
   const [localReceiptDrafts, setReceiptDrafts] = useState<readonly ReceiptDraft[]>([]);
   const receiptDrafts = managed?.receiptDrafts ?? localReceiptDrafts;
   const writing = useRef(false);
@@ -514,6 +519,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       if (response.kind === 'session-expired') {
         setExpiredToken(token);
         if (response.notAdmitted) {
+          if (unifiedEnabled && !managed && command.op === CREATE_WEB_PAGE_PROJECT) setCreateAwaitingReauth(true);
           setReceiptRecovery(null);
           setSubmittedSiteDraft(null);
           setSubmittedShellDraft(null);
@@ -770,7 +776,10 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     const result = validateEditablePage(JSON.stringify({ ...eventPage, hero:{ ...eventPage.hero, heading } }));
     if (!result.valid || result.value.version !== '0.1') return false;
     const payload=JSON.stringify(result.value);
-    if (unifiedEnabled && !managed) void write(createProject(payload));
+    if (unifiedEnabled && !managed) {
+      setCreateAwaitingReauth(false);
+      void write(createProject(payload));
+    }
     else requestWorkspaceTransition({ kind:'create', payload });
     return true;
   }
@@ -882,7 +891,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   }
   const message = hideStatus ? null : <p className="live-status" data-state={display} role="status" data-testid="storage-status">{statusText}</p>;
   const reauthorization = managed?.visible !== false && (!managed || Boolean(confirmed) || needsReauth) && <details>
-    <summary>Повторная авторизация</summary>
+    <summary ref={createAwaitingReauth ? createReauthSummary : undefined}>Повторная авторизация</summary>
     <DevPasswordForm action="Обновить сессию" busy={reauth === 'checking'}
       disabled={writingReceipt || checkingRecovery || signingOut} error={reauth === 'denied' ? reauthError : ''}
       onSubmit={replaceSession} onChange={() => { if (reauth === 'denied') setReauth('idle'); }} />
@@ -948,6 +957,8 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     ? <p className="live-status" data-state="saved" role="status">Проект создан.</p>
     : recovered ? message : display === 'opened' || display === 'dirty' || display === 'saved' ? null : message;
   if(unifiedEnabled && !managed) return <Library token={token} createTitle={createTitle} onCreateTitleChange={setCreateTitle} requiresReauth={needsReauth}
+    restoreCreate={createAwaitingReauth && reauth === 'accepted' && !locked && !receiptExpired}
+    onCancelCreate={() => { setCreateAwaitingReauth(false); setCreateTitle(''); }}
     documents={documentList.kind==='ready'?documentList.documents:[]} listState={workspaceList.kind}
     truncated={documentList.kind==='ready'&&documentList.truncated}
     busy={locked} createBlocked={receiptExpired} refresh={()=>void refreshDocuments(token,true)}

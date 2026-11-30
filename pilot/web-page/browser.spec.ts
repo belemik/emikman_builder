@@ -3459,6 +3459,8 @@ for (const refused of [true,false]) {
         await expect(library.getByTestId('storage-status')).toContainText('Проект не создан');
         await create.press('Enter');
         await expect(dialog.getByLabel('Заголовок первой страницы')).toHaveValue(title);
+        await expect(dialog.getByLabel('Заголовок первой страницы')).toBeFocused();
+        await expect(dialog.getByRole('status')).toHaveCount(0);
         expect(writes).toBe(1);
         await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
       } else {
@@ -3762,80 +3764,133 @@ test('Studio retries list errors without sharing drafts or relabelling a histori
   } finally {settleRetry.release();await cleanup(children);}
 });
 
-test('Create draft survives real 401 NOT_ADMITTED and same-owner reauthentication', async ({page, browser}, info) => {
-  const pilot = await expiredPilot(adoptionFlags);
-  try {
-    await enter(page, pilot.instance);
-    const library = libraryMain(page);
-    await expect(library.getByRole('heading', {name:'Пока нет проектов'})).toBeVisible();
-    const create = library.getByRole('button', {name:'Создать проект', exact:true}).first();
-    const dialog = page.getByRole('dialog', {name:'Создать проект'});
-    const title = dialog.getByLabel('Заголовок первой страницы');
-    const text = '  Городская библиотека — осень · 😀  ';
-    const endpoint = '/commands/' + recoveryCreate;
-    const commands: string[] = [];
-    page.on('request', request => {
-      if (request.url().endsWith(endpoint)) commands.push(request.postData()!);
+const createRecoveryNotice = 'Название сохранено. Продолжите создание проекта';
+
+async function createFocusSnapshot(page: Page) {
+  return page.evaluate(() => {
+    const element = document.activeElement;
+    const style = element && getComputedStyle(element);
+    return { tag:element?.tagName, label:element?.getAttribute('aria-label'), visible:element?.matches(':focus-visible'),
+      outlineStyle:style?.outlineStyle, outlineWidth:style?.outlineWidth, outlineColor:style?.outlineColor };
+  });
+}
+for (const width of [1440, 390, 320]) {
+  for (const [theme, mode] of [['Светлая','light'],['Тёмная','dark'],['Системная','system']] as const) {
+    test(`Create recovery focus after real 401 on ${width} px in ${mode}`, async ({page, browser}, info) => {
+      await page.setViewportSize({width,height:900});
+      await page.emulateMedia({reducedMotion:'reduce',colorScheme:mode==='system'?'dark':'light'});
+      const pilot = await expiredPilot(adoptionFlags);
+      try {
+        await enter(page, pilot.instance);
+        const library = libraryMain(page);
+        await expect(library.getByRole('heading', {name:'Пока нет проектов'})).toBeVisible();
+        await library.getByRole('combobox',{name:'Тема оболочки'}).selectOption({label:theme});
+        const create = library.getByRole('button', {name:'Создать проект', exact:true}).first();
+        const dialog = page.getByRole('dialog', {name:'Создать проект'});
+        const title = dialog.getByLabel('Заголовок первой страницы');
+        const text = '  Городская библиотека — осень · 😀  ';
+        const endpoint = '/commands/' + recoveryCreate;
+        const commands: string[] = [];
+        page.on('request', request => {
+          if (request.url().endsWith(endpoint)) commands.push(request.postData()!);
+        });
+        await create.press('Enter');
+        await expect(title).toBeFocused();
+        const initialFocus=await createFocusSnapshot(page);
+        await title.fill(text);
+        await pilot.expire();
+        const first = page.waitForResponse(response => response.url().endsWith(endpoint));
+        await dialog.getByRole('button', {name:'Создать сайт'}).press('Enter');
+        const refusal = await first;
+        expect(refusal.status()).toBe(401);
+        expect(await refusal.json()).toMatchObject({error:'C_SESSION', outcome:'NOT_ADMITTED'});
+        expect(commands).toHaveLength(1);
+        await expect(create).toBeDisabled();
+
+        const observer = await browser.newPage();
+        await enter(observer, pilot.instance);
+        await expect(libraryMain(observer).getByText('Пока нет проектов')).toBeVisible();
+        await observer.close();
+
+        const auth = library.getByText('Повторная авторизация', {exact:true});
+        await expect(auth).toBeFocused();
+        const authFocus=await createFocusSnapshot(page);
+        await auth.press('Enter');
+        await reauthorize(page, pilot.instance, 'foreignCode');
+        await expect(library.getByText('Сессию для этого Workspace подтвердить не удалось.')).toBeVisible();
+        await expect(create).toBeDisabled();
+        await expect(dialog).not.toBeVisible();
+        await expect(page.getByText(createRecoveryNotice,{exact:true})).toHaveCount(0);
+        await pilot.expire(); // Issue a fresh one-use claim for a separate account tab.
+        const foreign = await browser.newPage();
+        await enter(foreign, pilot.instance, 'foreignCode');
+        await libraryMain(foreign).getByRole('button', {name:'Создать проект', exact:true}).first().press('Enter');
+        await expect(foreign.getByLabel('Заголовок первой страницы')).toHaveValue('');
+        await foreign.close();
+        const passwordFocus=[];
+        for (let attempt=0; attempt<2; attempt++) {
+          const refusedLogin=page.waitForResponse(r=>r.url().endsWith('/session/dev-password'));
+          await submitPassword(page, 'Обновить сессию', 'synthetic-wrong-test-passphrase');
+          expect((await refusedLogin).status()).toBe(401);
+          await expect(library.getByRole('alert').filter({hasText:'Пароль не подошёл'})).toBeVisible();
+          await expect(create).toBeDisabled();
+          await expect(library.getByLabel('Пароль',{exact:true})).toBeFocused();
+          passwordFocus.push(await createFocusSnapshot(page));
+        }
+        await reauthorize(page, pilot.instance);
+        await expect(dialog).toBeVisible();
+        await expect(title).toHaveValue(text);
+        await expect(title).toBeFocused();
+        await expect(title).toHaveAccessibleName('Заголовок первой страницы');
+        await expect(title).toHaveAccessibleDescription(createRecoveryNotice);
+        await expect(dialog.getByRole('status')).toHaveText(createRecoveryNotice);
+        const focus=await createFocusSnapshot(page);
+        expect(focus).toMatchObject({tag:'INPUT',visible:true,outlineStyle:'solid'});
+        expect(parseFloat(focus.outlineWidth!)).toBeGreaterThanOrEqual(2);
+        expect(focus.outlineColor).not.toBe('rgba(0, 0, 0, 0)');
+        const modalFits=await dialog.evaluate(el=>{
+          const active=document.activeElement as HTMLElement;
+          const style=getComputedStyle(active);
+          const outline=parseFloat(style.outlineWidth)+parseFloat(style.outlineOffset);
+          const rect=active.getBoundingClientRect();
+          const bounds=el.getBoundingClientRect();
+          return el.scrollWidth<=el.clientWidth
+            && rect.left-outline>=bounds.left && rect.right+outline<=bounds.right;
+        });
+        expect(modalFits).toBe(true);
+        await expect(dialog.getByRole('button',{name:'Отмена',exact:true})).toBeEnabled();
+        expect(commands).toHaveLength(1);
+        const restored = await title.inputValue();
+        writeFileSync(info.outputPath('create-draft-before-retry.json'), JSON.stringify({
+          width, mode, initialFocus, authFocus, passwordFocus, focus, modalFits,
+          status:refusal.status(), writes:commands.length, restored, expected:text, projectsAfterRefusal:0,
+        }, null, 2));
+        await evidence(page,info,'create-draft-after-reauth');
+        const submit=dialog.getByRole('button',{name:'Создать сайт'});
+        await page.keyboard.press('Tab');
+        await expect(submit).toBeFocused();
+        await page.keyboard.press('Shift+Tab');
+        await expect(title).toBeFocused();
+        expect(commands).toHaveLength(1);
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('Enter');
+        await expect(openAdopted(page,text.trim())).toHaveCount(1);
+        await expect(library.getByRole('heading',{name:'Мои проекты'})).toBeFocused();
+        const successFocus=await createFocusSnapshot(page);
+        expect(commands).toHaveLength(2);
+        expect(JSON.parse(commands[1]).idempotencyKey).not.toBe(JSON.parse(commands[0]).idempotencyKey);
+        await create.press('Enter');
+        await expect(title).toHaveValue('');
+        expect(commands).toHaveLength(2);
+        writeFileSync(info.outputPath('create-draft-result.json'), JSON.stringify({
+          width, mode, successFocus, firstStatus:refusal.status(), writesBeforeExplicitRetry:1, totalWrites:commands.length,
+          restored, projectsAfterRefusal:0, confirmedProjects:1, foreignFormEmpty:true,
+          failedReauthAttempts:2, createDraftCleared:true,
+        }, null, 2));
+      } finally { await pilot.close(); }
     });
-    await create.press('Enter');
-    await title.fill(text);
-    await pilot.expire();
-    const first = page.waitForResponse(response => response.url().endsWith(endpoint));
-    await dialog.getByRole('button', {name:'Создать сайт'}).press('Enter');
-    const refusal = await first;
-    expect(refusal.status()).toBe(401);
-    expect(await refusal.json()).toMatchObject({error:'C_SESSION', outcome:'NOT_ADMITTED'});
-    expect(commands).toHaveLength(1);
-    await expect(create).toBeDisabled();
-
-    const observer = await browser.newPage();
-    await enter(observer, pilot.instance);
-    await expect(libraryMain(observer).getByText('Пока нет проектов')).toBeVisible();
-    await observer.close();
-
-    await library.getByText('Повторная авторизация', {exact:true}).press('Enter');
-    await reauthorize(page, pilot.instance, 'foreignCode');
-    await expect(library.getByText('Сессию для этого Workspace подтвердить не удалось.')).toBeVisible();
-    await expect(create).toBeDisabled();
-    await expect(dialog).not.toBeVisible();
-    await pilot.expire(); // Issue a fresh one-use claim for a separate account tab.
-    const foreign = await browser.newPage();
-    await enter(foreign, pilot.instance, 'foreignCode');
-    await libraryMain(foreign).getByRole('button', {name:'Создать проект', exact:true}).first().press('Enter');
-    await expect(foreign.getByLabel('Заголовок первой страницы')).toHaveValue('');
-    await foreign.close();
-    for (let attempt=0; attempt<2; attempt++) {
-      const refusedLogin=page.waitForResponse(r=>r.url().endsWith('/session/dev-password'));
-      await submitPassword(page, 'Обновить сессию', 'synthetic-wrong-test-passphrase');
-      expect((await refusedLogin).status()).toBe(401);
-      await expect(library.getByRole('alert').filter({hasText:'Пароль не подошёл'})).toBeVisible();
-      await expect(create).toBeDisabled();
-    }
-    await reauthorize(page, pilot.instance);
-    await expect(create).toBeEnabled();
-    await create.press('Enter');
-    expect(commands).toHaveLength(1);
-    const restored = await title.inputValue();
-    writeFileSync(info.outputPath('create-draft-before-retry.json'), JSON.stringify({
-      status:refusal.status(), writes:commands.length, restored, expected:text,
-      projectsAfterRefusal:0,
-    }, null, 2));
-    await evidence(page,info,'create-draft-after-reauth');
-    await expect(title).toHaveValue(text);
-    await dialog.getByRole('button', {name:'Создать сайт'}).press('Enter');
-    await expect(openAdopted(page,text.trim())).toHaveCount(1);
-    expect(commands).toHaveLength(2);
-    expect(JSON.parse(commands[1]).idempotencyKey).not.toBe(JSON.parse(commands[0]).idempotencyKey);
-    await create.press('Enter');
-    await expect(title).toHaveValue('');
-    expect(commands).toHaveLength(2);
-    writeFileSync(info.outputPath('create-draft-result.json'), JSON.stringify({
-      firstStatus:refusal.status(), writesBeforeExplicitRetry:1, totalWrites:commands.length,
-      restored, projectsAfterRefusal:0, confirmedProjects:1, foreignFormEmpty:true,
-      failedReauthAttempts:2, createDraftCleared:true,
-    }, null, 2));
-  } finally { await pilot.close(); }
-});
+  }
+}
 
 test('Create draft survives authentication required by a background list read', async ({page}) => {
   const pilot = await expiredPilot(adoptionFlags);
@@ -3894,6 +3949,8 @@ test('Create draft retains unknown 401 until the original operation is reconcile
     await reauthorize(page,server);
     await expect(openAdopted(page,name)).toHaveCount(1);
     await expect(create).toBeDisabled();
+    await expect(dialog).not.toBeVisible();
+    await expect(page.getByText(createRecoveryNotice,{exact:true})).toHaveCount(0);
     const receipt=page.waitForResponse(r=>r.url().endsWith(status));
     await library.getByRole('button',{name:'Проверить receipt'}).press('Enter');
     const read=await receipt;
@@ -3923,6 +3980,7 @@ test('Create draft cancels explicitly and a commit leaves the other Studio draft
     await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст другого сайта');
     await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
     const library=libraryMain(page);
+    await expect(openAdopted(page,'Существующий сайт')).toBeFocused();
     const create=library.getByRole('button',{name:'Создать проект',exact:true}).first();
     const dialog=page.getByRole('dialog',{name:'Создать проект'});
     const title=dialog.getByLabel('Заголовок первой страницы');
@@ -3941,10 +3999,59 @@ test('Create draft cancels explicitly and a commit leaves the other Studio draft
     await expect(openAdopted(page,'Второй сайт')).toHaveCount(1);
     await create.press('Enter');
     await expect(title).toHaveValue('');
-    await dialog.getByRole('button',{name:'Закрыть: Создать проект',exact:true}).press('Enter');
+    await dialog.getByRole('button',{name:'Отмена',exact:true}).press('Enter');
     await library.getByRole('button',{name:'Продолжить проект Существующий сайт'}).press('Enter');
     await expect(studio.getByLabel(/^Заголовок/)).toHaveValue('Локальный заголовок другого сайта');
     await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст другого сайта');
     expect(writes).toBe(1);
   } finally {await cleanup(children);}
 });
+
+for(const via of ['Escape','Отмена']) {
+  test('Create recovery returns focus to the next valid launcher after '+via,async ({page},info)=>{
+    const pilot=await expiredPilot(adoptionFlags);
+    try {
+      await page.setViewportSize({width:390,height:900});
+      await enter(page,pilot.instance);
+      const lib=libraryMain(page);
+      await expect(lib.getByRole('heading',{name:'Пока нет проектов'})).toBeVisible();
+      const launchers=lib.getByRole('button',{name:'Создать проект',exact:true});
+      const header=launchers.first();
+      const original=launchers.last();
+      const dialog=page.getByRole('dialog',{name:'Создать проект'});
+      const title=dialog.getByLabel('Заголовок первой страницы');
+      let writes=0;
+      page.on('request',req=>{if(req.url().endsWith('/commands/'+recoveryCreate)) writes++;});
+      await original.press('Enter');
+      await expect(title).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(original).toBeFocused();
+      await original.press('Enter');
+      await title.fill('Архив с отменой · 😀');
+      await pilot.expire();
+      const rejected=page.waitForResponse(r=>r.url().endsWith('/commands/'+recoveryCreate));
+      await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+      expect(await (await rejected).json()).toMatchObject({error:'C_SESSION',outcome:'NOT_ADMITTED'});
+      // The next successful list read replaces the empty-state launcher with a card.
+      const owner=await page.context().browser()!.newPage();
+      await enter(owner,pilot.instance);
+      await createAdopted(owner,'Независимый проект');
+      await owner.close();
+      await lib.getByText('Повторная авторизация',{exact:true}).press('Enter');
+      await reauthorize(page,pilot.instance);
+      await expect(title).toBeFocused();
+      await expect(title).toHaveAccessibleDescription(createRecoveryNotice);
+      await expect(launchers).toHaveCount(1);
+      if(via==='Escape') await page.keyboard.press('Escape');
+      else await dialog.getByRole('button',{name:'Отмена',exact:true}).press('Enter');
+      await expect(dialog).not.toBeVisible();
+      await expect(header).toBeFocused();
+      const focus=await createFocusSnapshot(page);
+      await header.press('Enter');
+      await expect(title).toHaveValue('');
+      await expect(dialog.getByRole('status')).toHaveCount(0);
+      expect(writes).toBe(1);
+      writeFileSync(info.outputPath('cancel-focus.json'),JSON.stringify({via,focus,writes},null,2));
+    } finally {await pilot.close();}
+  });
+}
