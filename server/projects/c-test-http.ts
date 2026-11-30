@@ -30,6 +30,8 @@ export interface CRequestDiagnostic {
  readonly errorCode: string | null;
  readonly durationMs: number;
  readonly queueMs: number;
+ readonly queueDeadlineMs: number;
+ readonly workerDispatched: boolean;
  readonly transactionStage: CStorageDiagnostic['stage'] | 'not-dispatched' | 'worker-dispatched';
  readonly sqlite: CStorageDiagnostic['sqlite'];
  readonly cas: 'not-run' | 'committed' | 'conflict' | 'undetermined';
@@ -56,19 +58,52 @@ export async function startCTestHttp(options:CTestOptions={}) {
  let repository:BTestRepository;const policy=inspectTestFoundationPolicy(FOUNDATION_TEST_PROFILE);if(policy.kind!=='test-policy-ready')throw Error('C_POLICY');
  const auth=createTestPrincipalBoundary(policy.policy,{now:Date.now,resolveSession:k=>sessions.resolve(k),resolveResource:(k,id)=>repository?.ownership(k,id)??null});if(auth.kind!=='test-boundary-ready')throw Error('C_AUTH');const boundary=auth.boundary;repository=new BTestRepository(main,ledger,boundary,Date.now,undefined,{webPageProfile:profile});
  const pages=new CTestPages();let active=0,peakActive=0,peakQueued=0,closed=false,dropped=false,origin='';const controllers=new Set<AbortController>(),tasks=new Set<Promise<void>>();
- type Waiter={grant:()=>void};const queue:Waiter[]=[];
- const release=()=>{active--;queue.shift()?.grant();};
- function acquire(signal:AbortSignal,onQueued?:()=>void):Promise<()=>void>{
-  if(signal.aborted||closed)return Promise.reject(new CFailure(503,'C_CANCELLED'));
-  if(active<P.active){active++;peakActive=Math.max(peakActive,active);return Promise.resolve(release);}
-  if(queue.length>=P.queued)return Promise.reject(new CFailure(503,'C_CAPACITY'));
-  return new Promise((resolve,reject)=>{
-   const cleanup=()=>{clearTimeout(timer);signal.removeEventListener('abort',cancel);};
-   const cancel=()=>{cleanup();const i=queue.indexOf(waiter);if(i>=0)queue.splice(i,1);reject(new CFailure(503,'C_QUEUE'));};
-   const waiter={grant:()=>{cleanup();active++;peakActive=Math.max(peakActive,active);resolve(release);}};
-   const timer=setTimeout(cancel,P.queueMs);
-   signal.addEventListener('abort',cancel,{once:true});queue.push(waiter);peakQueued=Math.max(peakQueued,queue.length);
-   try{onQueued?.();}catch{/* Observer errors do not reject admission. */}
+ type Waiter = { grant: () => boolean };
+ const queue: Waiter[] = [];
+ function release() {
+  active--;
+  while (queue.length && !queue[0].grant()) { /* Discard expired waiters before transferring this slot. */ }
+ }
+ function acquire(signal: AbortSignal, onQueued?: () => void): Promise<() => void> {
+  if (signal.aborted || closed) return Promise.reject(new CFailure(503,'C_CANCELLED'));
+  if (active < P.active) {
+   active++; peakActive = Math.max(peakActive,active);
+   return Promise.resolve(release);
+  }
+  if (queue.length >= P.queued) return Promise.reject(new CFailure(503,'C_CAPACITY'));
+  const deadline = performance.now() + P.queueMs;
+  return new Promise((resolve,reject) => {
+   function remove() {
+    const index = queue.indexOf(waiter);
+    if (index < 0) return false;
+    queue.splice(index,1);
+    clearTimeout(timer);
+    signal.removeEventListener('abort',cancel);
+    return true;
+   }
+   function cancel() {
+    if (remove()) reject(new CFailure(503,'C_QUEUE'));
+   }
+   const waiter: Waiter = { grant() {
+    if (closed || signal.aborted || performance.now() >= deadline) {
+     cancel();
+     return false;
+    }
+    if (!remove()) return false;
+    active++; peakActive = Math.max(peakActive,active);
+    resolve(release);
+    return true;
+   }};
+   function expire() {
+    const remaining = deadline - performance.now();
+    if (remaining > 0) timer = setTimeout(expire,Math.ceil(remaining));
+    else cancel();
+   }
+   let timer = setTimeout(expire,P.queueMs);
+   queue.push(waiter);
+   signal.addEventListener('abort',cancel,{once:true});
+   peakQueued = Math.max(peakQueued,queue.length);
+   try { onQueued?.(); } catch { /* Diagnostic observers do not affect admission. */ }
   });
  }
  async function wait(hook:(()=>Promise<void>)|undefined,signal:AbortSignal){if(signal.aborted)cFail(504,'C_TIMEOUT');if(!hook)return;let abort=()=>{};try{await Promise.race([hook(),new Promise<never>((_,reject)=>{abort=()=>reject(new CFailure(504,'C_TIMEOUT'));signal.addEventListener('abort',abort,{once:true});})]);}finally{signal.removeEventListener('abort',abort);}if(signal.aborted)cFail(504,'C_TIMEOUT');}
@@ -280,7 +315,7 @@ export async function startCTestHttp(options:CTestOptions={}) {
    if(diagnosticOperation){
     try{
      options.diagnostics?.record({operation:diagnosticOperation,mode:diagnosticMode,httpStatus,errorCode,
-      durationMs:Math.round(performance.now()-started),queueMs,transactionStage,sqlite,cas,reconciliation});
+      durationMs:Math.round(performance.now()-started),queueMs,queueDeadlineMs:P.queueMs,workerDispatched:transactionStage!=='not-dispatched',transactionStage,sqlite,cas,reconciliation});
     }catch{/* Diagnostics are separate from transport and storage outcomes. */}
    }
   }
