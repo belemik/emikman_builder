@@ -32,7 +32,9 @@ export type StudioTarget = { locator:Locator; doc?:Doc; view:SiteView; title:str
 export type StudioActivity = { dirty:boolean; protectedWork:boolean; busy:boolean };
 export type LibraryReceipt = { revision:Confirmed['revision']; firstDocument?:string; date:number };
 type Props = {
-  retryCreateTitle: string;
+  createTitle: string;
+  onCreateTitleChange: (title: string) => void;
+  requiresReauth: boolean;
   token:string; documents:readonly Doc[]; listState:'idle'|'loading'|'ready'|'error'; truncated:boolean;
   busy:boolean; createBlocked:boolean; refresh:()=>void; feedback:ReactNode; create:(name:string)=>boolean; signOut:()=>void;
   receipt?:LibraryReceipt;
@@ -40,7 +42,7 @@ type Props = {
     report:(id:string,activity:StudioActivity)=>void,acknowledge:(receipt:LibraryReceipt)=>void)=>ReactNode;
 };
 
-export function Library({retryCreateTitle,token,documents,listState,truncated,busy,createBlocked,refresh,feedback,create,signOut,receipt,studio}:Props){
+export function Library({createTitle,onCreateTitleChange,requiresReauth,token,documents,listState,truncated,busy,createBlocked,refresh,feedback,create,signOut,receipt,studio}:Props){
  const [section,S]=useState('Главная'),[drawer,D]=useState(false),[dialog,M]=useState(''),[menu,K]=useState(''),[name,N]=useState('');
  const [query,Q]=useState(''),[sort,T]=useState('name'),[filter,F]=useState('all'),[prefs,P]=useState(blank);
  const [brief,B]=useState(''),[sent,U]=useState<string[]>([]),[active,A]=useState(''),[tabs,H]=useState<Record<string,StudioTarget>>({});
@@ -95,12 +97,13 @@ export function Library({retryCreateTitle,token,documents,listState,truncated,bu
    });
  },[]);
  const protectedWork=busy||createBlocked||Object.values(activity).some(item=>item.protectedWork)||!!brief.trim()||sent.length>0;
+ const hasCreateDraft=Boolean(createTitle);
  useEffect(()=>{
-   if(!protectedWork)return;
+   if(!protectedWork&&!hasCreateDraft)return;
    const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue=''};
    window.addEventListener('beforeunload',warn);
    return()=>window.removeEventListener('beforeunload',warn);
- },[protectedWork]);
+ },[protectedWork,hasCreateDraft]);
  function go(s:string){S(s);Q('');F('all');D(false);K('');J('');requestAnimationFrame(()=>focusHeading.current?.focus())}
  const cannotOpen=busy || Object.values(activity).some(item=>item.busy);
  function openTarget(target:StudioTarget,buttonId?:string){
@@ -164,7 +167,6 @@ export function Library({retryCreateTitle,token,documents,listState,truncated,bu
  <div className="lib-more"><button className="lib-dots" aria-label={'Действия проекта '+title} aria-expanded={menu===id} onClick={e=>{menuTrigger.current=e.currentTarget;K(menu===id?'':id)}}>···</button>
  {menu===id&&<div className="lib-pop"><button onClick={()=>open(doc)}>Открыть в Studio</button><button onClick={()=>{N(title);M('rename:'+id);K('')}}>Назвать в библиотеке</button><button onClick={()=>star(id)}>{fav?'Убрать из избранного':'В избранное'}</button></div>}</div></article>})}</div>;
  function openCreate() {
-   N(retryCreateTitle);
    setCreateError(false);
    M('create');
  }
@@ -213,7 +215,7 @@ export function Library({retryCreateTitle,token,documents,listState,truncated,bu
  <div role="status">{notice}</div></div></main>
  <Modal open={drawer} title="Навигация" onClose={()=>D(false)}><nav className="lib-mobile-nav">{navItems}</nav></Modal>
  <Modal open={dialog.startsWith('rename:')} title="Название в библиотеке" onClose={()=>M('')}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(!name.trim())return;P(p=>({...p,names:{...p.names,[dialog.slice(7)]:name.trim()}}));M('');requestAnimationFrame(()=>menuTrigger.current?.focus())}}><label>Название проекта<input maxLength={100} required value={name} onChange={e=>N(e.target.value)}/></label><p>Отображается в этой вкладке. Заголовки страниц сохраняются отдельно.</p><button className="z-button z-primary" disabled={!name.trim()}>Применить название</button></form></Modal>
- <Modal open={dialog==='create'} title="Создать проект" onClose={()=>M('')}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(canCreate&&name.trim()){coverAbort.current?.abort();if(create(name.trim())){M('');go('Мои проекты')}else setCreateError(true)}}}><label>Заголовок первой страницы<input autoComplete="off" required maxLength={100} pattern="[^<>]+" value={name} onChange={e=>{N(e.target.value);setCreateError(false)}} placeholder="Новый сайт"/></label>
- <p>Сайт начнётся со страницы события с этим заголовком.</p>{createError&&<p role="alert">Введите заголовок обычным текстом длиной до 100 символов.</p>}<button type="submit" className="z-button z-primary" disabled={!canCreate||!name.trim()}>Создать сайт</button></form><details className="lib-plans"><summary>Способы создания в планах</summary><ul>{creationPlans.map(x=><li key={x}>{x}</li>)}</ul></details></Modal>
+ <Modal open={dialog==='create'&&!requiresReauth} title="Создать проект" onClose={()=>{onCreateTitleChange('');M('')}}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(canCreate&&createTitle.trim()){coverAbort.current?.abort();if(create(createTitle.trim())){M('');go('Мои проекты')}else setCreateError(true)}}}><label>Заголовок первой страницы<input autoComplete="off" required maxLength={100} pattern="[^<>]+" value={createTitle} onChange={e=>{onCreateTitleChange(e.target.value);setCreateError(false)}} placeholder="Новый сайт"/></label>
+ <p>Сайт начнётся со страницы события с этим заголовком.</p>{createError&&<p role="alert">Введите заголовок обычным текстом длиной до 100 символов.</p>}<button type="submit" className="z-button z-primary" disabled={!canCreate||!createTitle.trim()}>Создать сайт</button></form><details className="lib-plans"><summary>Способы создания в планах</summary><ul>{creationPlans.map(x=><li key={x}>{x}</li>)}</ul></details></Modal>
  </div>{Object.entries(tabs).map(([id,t])=><div key={id} id={'studio-'+id} data-library-session={id} hidden={id!==active} inert={id!==active}>{studio(t,id===active,prefs.names[id]??t.title,back,()=>close(id),report,acknowledge)}</div>)}</>
 }

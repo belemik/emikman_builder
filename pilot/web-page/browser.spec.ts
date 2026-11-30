@@ -3351,6 +3351,9 @@ for (const authFirst of [false, true]) {
       await expect(openAdopted(page,target)).toHaveCount(1);
       expect(lost.commands).toHaveLength(1);
       expect(lost.checks).toEqual(authFirst ? [lost.commands[0], lost.commands[0]] : [lost.commands[0]]);
+      await create.first().press('Enter');
+      await expect(dialog.getByLabel('Заголовок первой страницы')).toHaveValue('');
+      expect(lost.commands).toHaveLength(1);
       writeFileSync(info.outputPath('workspace-operation-identity.json'), JSON.stringify({
         elapsed, authFirst, writes:lost.commands.length, created:1, result:current,
       }, null, 2));
@@ -3521,12 +3524,17 @@ function listBarrier() {
 for (const lateStatus of [503, 200]) {
   test('Studio document list ignores a parked read ending in ' + lateStatus, async ({page,browser},info)=>{
     const children:Instance[]=[];
-    const started=listBarrier(), release=listBarrier(), delivered=listBarrier();
+    const started=listBarrier(), release=listBarrier(), consumed=listBarrier();
+    const marker = 'x-zarya-playwright-list';
+    let readback: {status:number; truncated?:boolean; activeProjectId:string|null} | undefined;
     try {
       const server=await start(children,adoptionFlags);
       const setup=await browser.newPage();
       await enter(setup,server);
+      await expect(libraryMain(setup).getByRole('heading', {name:'Пока нет проектов'})).toBeVisible();
+      const seedResponse = setup.waitForResponse(r => r.url().endsWith(studioListPath) && r.status() === 200);
       await createAdopted(setup,'Архив маршрутов');
+      const snapshot = await (await seedResponse).json();
       if(lateStatus===200) await createAdopted(setup,'Маршруты другого проекта');
       await openAdopted(setup,'Архив маршрутов').click();
       await expect(visibleStudio(setup).getByTestId('pilot-revision')).not.toBeEmpty();
@@ -3536,22 +3544,48 @@ for (const lateStatus of [503, 200]) {
       let reads=0, writes=0;
       page.on('request',r=>{if(/\/commands\/(create|save|add)-/.test(r.url()))writes++;});
       const refusal={status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_QUEUE',outcome:'UNKNOWN_OUTCOME'}};
+      await page.exposeFunction('releaseParkedList', async () => {
+        started.release();
+        await release.ready;
+      });
+      await page.exposeFunction('ackParkedList', (result: NonNullable<typeof readback>) => {
+        readback = result;
+        consumed.release();
+      });
+      // Hold the completed browser response at the fetch boundary. Connection
+      // timing and the six-second fetch timer cannot swallow the delayed reply.
+      await page.addInitScript(probeHeader => {
+        const fixture = window as unknown as {
+          releaseParkedList: () => Promise<void>;
+          ackParkedList: (result: {status:number; truncated?:boolean; activeProjectId:string|null}) => Promise<void>;
+        };
+        const fetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const wire = await fetch(input, init);
+          if (wire.headers.get(probeHeader) !== 'parked') return wire;
+          const body = await wire.text();
+          await fixture.releaseParkedList();
+          const response = new Response(body, {status:wire.status, headers:wire.headers});
+          const json = response.json.bind(response);
+          response.json = async () => {
+            const payload = await json();
+            await fixture.ackParkedList({
+              status:response.status, truncated:payload.result?.truncated,
+              activeProjectId:document.querySelector('[data-library-session]:not([hidden])')?.getAttribute('data-library-session') ?? null,
+            });
+            return payload;
+          };
+          return response;
+        };
+      },marker);
       await page.route('**'+studioListPath,async route=>{
         const order=++reads;
         if(order===1) return route.fulfill(refusal);
-        if(order===2){
-          const reply=await route.fetch({maxRetries:0});
-          expect(reply.status()).toBe(200);
-          started.release();
-          await release.ready;
-          if(lateStatus===503) await route.fulfill(refusal);
-          else {
-            const {scope,result}=await reply.json();
-            // A well-formed older response must not replace the confirmed list.
-            await route.fulfill({status:200,json:{scope,result:{...result,truncated:true}}});
-          }
-          delivered.release();
-          return;
+        if(order===2) {
+          const headers = {[marker]:'parked'};
+          return lateStatus===503 ? route.fulfill({...refusal,headers}) : route.fulfill({
+            status:200, headers, json:{...snapshot,result:{...snapshot.result,truncated:true}},
+          });
         }
         return route.continue();
       });
@@ -3582,12 +3616,18 @@ for (const lateStatus of [503, 200]) {
         await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Маршруты другого проекта');
         await expect(save).toBeEnabled();
       }
-      const delay=page.waitForResponse(r=>r.url().endsWith(studioListPath)&&r.status()===lateStatus);
+      const activeProjectId = await studio.getAttribute('data-library-session');
+      const originalProjectId = JSON.parse(locator).revision.projectId;
+      expect(activeProjectId).toBeTruthy();
+      if (lateStatus===200) expect(activeProjectId).not.toBe(originalProjectId);
+      else expect(activeProjectId).toBe(originalProjectId);
       release.release();
-      await delivered.ready;
-      await delay;
+      await consumed.ready;
+      expect(readback).toMatchObject({status:lateStatus,activeProjectId});
+      if (lateStatus===200) expect(readback?.truncated).toBe(true);
       await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
       await expect(save).toBeEnabled();
+      await expect(studio).toHaveAttribute('data-library-session',activeProjectId!);
       if(lateStatus===200){
         await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Маршруты другого проекта');
         await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
@@ -3600,7 +3640,7 @@ for (const lateStatus of [503, 200]) {
       await expect(openAdopted(page,'Архив маршрутов')).toBeVisible();
       await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).press('Enter');
       const enabledAfterReturn=await save.isEnabled();
-      writeFileSync(info.outputPath('document-list.json'),JSON.stringify({reads,writes,lateStatus,switchedProjectBeforeReply:lateStatus===200,enabledBeforeReturn,enabledAfterReturn},null,2));
+      writeFileSync(info.outputPath('document-list.json'),JSON.stringify({reads,writes,lateStatus,readback,activeProjectId,originalProjectId,switchedProjectBeforeReply:lateStatus===200,enabledBeforeReturn,enabledAfterReturn},null,2));
       await evidence(page,info,'document-list-'+lateStatus);
       await expect(save).toBeEnabled();
       await studio.getByRole('button',{name:'Вернуться в Editor'}).press('Enter');
@@ -3720,4 +3760,191 @@ test('Studio retries list errors without sharing drafts or relabelling a histori
     expect(writes).toBe(0);
     writeFileSync(info.outputPath('document-list-retry.json'),JSON.stringify({calls,writes,repeat503:true,saveAfterConfirmation:true,focusPreserved:true,isolatedDrafts:true,historicalPinPreserved:true},null,2));
   } finally {settleRetry.release();await cleanup(children);}
+});
+
+test('Create draft survives real 401 NOT_ADMITTED and same-owner reauthentication', async ({page, browser}, info) => {
+  const pilot = await expiredPilot(adoptionFlags);
+  try {
+    await enter(page, pilot.instance);
+    const library = libraryMain(page);
+    await expect(library.getByRole('heading', {name:'Пока нет проектов'})).toBeVisible();
+    const create = library.getByRole('button', {name:'Создать проект', exact:true}).first();
+    const dialog = page.getByRole('dialog', {name:'Создать проект'});
+    const title = dialog.getByLabel('Заголовок первой страницы');
+    const text = '  Городская библиотека — осень · 😀  ';
+    const endpoint = '/commands/' + recoveryCreate;
+    const commands: string[] = [];
+    page.on('request', request => {
+      if (request.url().endsWith(endpoint)) commands.push(request.postData()!);
+    });
+    await create.press('Enter');
+    await title.fill(text);
+    await pilot.expire();
+    const first = page.waitForResponse(response => response.url().endsWith(endpoint));
+    await dialog.getByRole('button', {name:'Создать сайт'}).press('Enter');
+    const refusal = await first;
+    expect(refusal.status()).toBe(401);
+    expect(await refusal.json()).toMatchObject({error:'C_SESSION', outcome:'NOT_ADMITTED'});
+    expect(commands).toHaveLength(1);
+    await expect(create).toBeDisabled();
+
+    const observer = await browser.newPage();
+    await enter(observer, pilot.instance);
+    await expect(libraryMain(observer).getByText('Пока нет проектов')).toBeVisible();
+    await observer.close();
+
+    await library.getByText('Повторная авторизация', {exact:true}).press('Enter');
+    await reauthorize(page, pilot.instance, 'foreignCode');
+    await expect(library.getByText('Сессию для этого Workspace подтвердить не удалось.')).toBeVisible();
+    await expect(create).toBeDisabled();
+    await expect(dialog).not.toBeVisible();
+    await pilot.expire(); // Issue a fresh one-use claim for a separate account tab.
+    const foreign = await browser.newPage();
+    await enter(foreign, pilot.instance, 'foreignCode');
+    await libraryMain(foreign).getByRole('button', {name:'Создать проект', exact:true}).first().press('Enter');
+    await expect(foreign.getByLabel('Заголовок первой страницы')).toHaveValue('');
+    await foreign.close();
+    for (let attempt=0; attempt<2; attempt++) {
+      const refusedLogin=page.waitForResponse(r=>r.url().endsWith('/session/dev-password'));
+      await submitPassword(page, 'Обновить сессию', 'synthetic-wrong-test-passphrase');
+      expect((await refusedLogin).status()).toBe(401);
+      await expect(library.getByRole('alert').filter({hasText:'Пароль не подошёл'})).toBeVisible();
+      await expect(create).toBeDisabled();
+    }
+    await reauthorize(page, pilot.instance);
+    await expect(create).toBeEnabled();
+    await create.press('Enter');
+    expect(commands).toHaveLength(1);
+    const restored = await title.inputValue();
+    writeFileSync(info.outputPath('create-draft-before-retry.json'), JSON.stringify({
+      status:refusal.status(), writes:commands.length, restored, expected:text,
+      projectsAfterRefusal:0,
+    }, null, 2));
+    await evidence(page,info,'create-draft-after-reauth');
+    await expect(title).toHaveValue(text);
+    await dialog.getByRole('button', {name:'Создать сайт'}).press('Enter');
+    await expect(openAdopted(page,text.trim())).toHaveCount(1);
+    expect(commands).toHaveLength(2);
+    expect(JSON.parse(commands[1]).idempotencyKey).not.toBe(JSON.parse(commands[0]).idempotencyKey);
+    await create.press('Enter');
+    await expect(title).toHaveValue('');
+    expect(commands).toHaveLength(2);
+    writeFileSync(info.outputPath('create-draft-result.json'), JSON.stringify({
+      firstStatus:refusal.status(), writesBeforeExplicitRetry:1, totalWrites:commands.length,
+      restored, projectsAfterRefusal:0, confirmedProjects:1, foreignFormEmpty:true,
+      failedReauthAttempts:2, createDraftCleared:true,
+    }, null, 2));
+  } finally { await pilot.close(); }
+});
+
+test('Create draft survives authentication required by a background list read', async ({page}) => {
+  const pilot = await expiredPilot(adoptionFlags);
+  const started=listBarrier(), release=listBarrier();
+  try {
+    let writes=0;
+    page.on('request', request=>{if(request.url().endsWith('/commands/'+recoveryCreate)) writes++;});
+    await page.route('**'+studioListPath, async route=>{
+      started.release();
+      await release.ready;
+      await route.continue();
+    },{times:1});
+    await enter(page,pilot.instance);
+    await started.ready;
+    const library=libraryMain(page);
+    const dialog=page.getByRole('dialog',{name:'Создать проект'});
+    await library.getByRole('button',{name:'Создать проект',exact:true}).first().press('Enter');
+    const title=dialog.getByLabel('Заголовок первой страницы');
+    await title.fill('Полевой архив · 😀');
+    await pilot.expire();
+    const denied=page.waitForResponse(r=>r.url().endsWith(studioListPath)&&r.status()===401);
+    release.release();
+    await denied;
+    await expect(dialog).not.toBeVisible();
+    await library.getByText('Повторная авторизация',{exact:true}).press('Enter');
+    await reauthorize(page,pilot.instance);
+    await expect(title).toHaveValue('Полевой архив · 😀');
+    expect(writes).toBe(0);
+  } finally {release.release();await pilot.close();}
+});
+
+test('Create draft retains unknown 401 until the original operation is reconciled', async ({page},info) => {
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,adoptionFlags);
+    await enter(page,server);
+    const library=libraryMain(page);
+    await expect(library.getByRole('heading',{name:'Пока нет проектов'})).toBeVisible();
+    const create=library.getByRole('button',{name:'Создать проект',exact:true}).first();
+    const dialog=page.getByRole('dialog',{name:'Создать проект'});
+    const name='Уцелевший проект';
+    const writes:(string|null)[]=[];
+    const command='/commands/'+recoveryCreate;
+    const status='/status/'+recoveryCreate;
+    page.on('request',request=>{if(request.url().endsWith(command)) writes.push(request.postData());});
+    await page.route('**'+command,async route=>{
+      const committed=await route.fetch({maxRetries:0});
+      expect(committed.status()).toBe(200);
+      expect((await committed.json()).result.kind).toBe('committed');
+      await route.fulfill({status:401,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_SESSION',outcome:'UNKNOWN_OUTCOME'}});
+    },{times:1});
+    await create.press('Enter');
+    await dialog.getByLabel('Заголовок первой страницы').fill(name);
+    await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+    await library.getByText('Повторная авторизация',{exact:true}).press('Enter');
+    await reauthorize(page,server);
+    await expect(openAdopted(page,name)).toHaveCount(1);
+    await expect(create).toBeDisabled();
+    const receipt=page.waitForResponse(r=>r.url().endsWith(status));
+    await library.getByRole('button',{name:'Проверить receipt'}).press('Enter');
+    const read=await receipt;
+    expect(read.status()).toBe(200);
+    expect(read.request().postData()).toBe(writes[0]);
+    await expect(create).toBeEnabled();
+    await create.press('Enter');
+    await expect(dialog.getByLabel('Заголовок первой страницы')).toHaveValue('');
+    expect(writes).toHaveLength(1);
+    writeFileSync(info.outputPath('unknown-401.json'),JSON.stringify({
+      admission:'UNKNOWN_OUTCOME', receiptStatus:read.status(), originalCommandReconciled:true,
+      writes:writes.length, projects:1, createDraftCleared:true,
+    },null,2));
+  } finally {await cleanup(children);}
+});
+
+test('Create draft cancels explicitly and a commit leaves the other Studio draft intact', async ({page}) => {
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,adoptionFlags);
+    await enter(page,server);
+    await createAdopted(page,'Существующий сайт');
+    await openAdopted(page,'Существующий сайт').press('Enter');
+    const studio=visibleStudio(page);
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    await edit(page,'Локальный заголовок другого сайта');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст другого сайта');
+    await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+    const library=libraryMain(page);
+    const create=library.getByRole('button',{name:'Создать проект',exact:true}).first();
+    const dialog=page.getByRole('dialog',{name:'Создать проект'});
+    const title=dialog.getByLabel('Заголовок первой страницы');
+    let writes=0;
+    page.on('request',request=>{if(/\/commands\/(create|save|add)-/.test(request.url())) writes++;});
+    await create.press('Enter');
+    await title.fill('Название для отмены');
+    await page.keyboard.press('Escape');
+    await expect(dialog).not.toBeVisible();
+    await expect(create).toBeFocused();
+    expect(writes).toBe(0);
+    await create.press('Enter');
+    await expect(title).toHaveValue('');
+    await title.fill('Второй сайт');
+    await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+    await expect(openAdopted(page,'Второй сайт')).toHaveCount(1);
+    await create.press('Enter');
+    await expect(title).toHaveValue('');
+    await dialog.getByRole('button',{name:'Закрыть: Создать проект',exact:true}).press('Enter');
+    await library.getByRole('button',{name:'Продолжить проект Существующий сайт'}).press('Enter');
+    await expect(studio.getByLabel(/^Заголовок/)).toHaveValue('Локальный заголовок другого сайта');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст другого сайта');
+    expect(writes).toBe(1);
+  } finally {await cleanup(children);}
 });

@@ -269,6 +269,9 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     managed?.list.kind === 'ready' ? confirmedDocumentList(managed.list, managedProjectId) : { kind: 'idle' });
   const [listRetryRequested, setListRetryRequested] = useState(false);
   const [libraryReceipt, setLibraryReceipt]=useState<LibraryReceipt>();
+  // The Create form belongs to the Workspace owner in this tab. The root
+  // survives same-owner reauthentication and is remounted after sign-out.
+  const [createTitle, setCreateTitle] = useState('');
   const referenceId=useId();
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
   const [workspaceRead, setWorkspaceRead] = useState<WebPageDocumentSummary>();
@@ -570,6 +573,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       }
       acknowledge(result.revision, command.op===CREATE_WEB_PAGE_PROJECT?result.documentId:undefined);
       if (command.op === CREATE_WEB_PAGE_PROJECT) {
+        setCreateTitle('');
         void refreshDocuments(token);
       } else {
         const payload: string = JSON.parse(command.bytes).payload;
@@ -611,6 +615,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       setOperationProof(proof);
       setReceiptRecovery(null);
       if (proof.kind === 'committed') {
+        if (receiptRecovery.command.op === CREATE_WEB_PAGE_PROJECT) setCreateTitle('');
         acknowledge(proof.revision, receiptRecovery.command.op === CREATE_WEB_PAGE_PROJECT ? proof.documentId : undefined);
       }
       void refreshDocuments(token, true);
@@ -760,12 +765,10 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     leaveWorkspace(target);
   }
 
-  const lastCreateTitle = useRef('');
   function createFromLibrary(heading: string) {
     if (locked || receiptExpired) return false;
     const result = validateEditablePage(JSON.stringify({ ...eventPage, hero:{ ...eventPage.hero, heading } }));
     if (!result.valid || result.value.version !== '0.1') return false;
-    lastCreateTitle.current = heading;
     const payload=JSON.stringify(result.value);
     if (unifiedEnabled && !managed) void write(createProject(payload));
     else requestWorkspaceTransition({ kind:'create', payload });
@@ -944,7 +947,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const libraryFeedback = display === 'saved' && lastWrite === CREATE_WEB_PAGE_PROJECT
     ? <p className="live-status" data-state="saved" role="status">Проект создан.</p>
     : recovered ? message : display === 'opened' || display === 'dirty' || display === 'saved' ? null : message;
-  if(unifiedEnabled && !managed) return <Library token={token} retryCreateTitle={createRefused ? lastCreateTitle.current : ''}
+  if(unifiedEnabled && !managed) return <Library token={token} createTitle={createTitle} onCreateTitleChange={setCreateTitle} requiresReauth={needsReauth}
     documents={documentList.kind==='ready'?documentList.documents:[]} listState={workspaceList.kind}
     truncated={documentList.kind==='ready'&&documentList.truncated}
     busy={locked} createBlocked={receiptExpired} refresh={()=>void refreshDocuments(token,true)}
