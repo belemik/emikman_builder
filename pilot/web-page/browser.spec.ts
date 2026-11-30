@@ -1,29 +1,51 @@
 import { createHash } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { WEB_PAGE_WORKSPACE_HTTP_SCOPE } from '../../server/projects/c-test-web-page-policy';
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test';
+import { provisionDevPassword } from './dev-password';
 
 type Info = { url: string; credentials: string; state: string; pid: number };
 type Instance = { info: Info; close: () => Promise<void> };
 const program = fileURLToPath(new URL('./start.ts', import.meta.url));
+const fixturePassword = 'synthetic-owner-test-passphrase';
 
-async function start(children: Instance[], args: readonly string[] = [], clockFile?: string): Promise<Instance> {
-  // Advance only the pilot's clock so the real 60-second lease check can run without a one-minute sleep.
-  const clock = clockFile ? ['--import', 'data:text/javascript,' + encodeURIComponent(
-    `import { readFileSync } from 'node:fs'; const now = Date.now; Date.now = () => now() + Number(readFileSync(${JSON.stringify(clockFile)}, 'utf8'));`,
-  )] : [];
-  const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', ...clock, program, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+async function start(children: Instance[], args: readonly string[] = [], verifierHome?: string, clockFile?: string): Promise<Instance> {
+  // Use only a synthetic verifier in browser tests, even when the host has a configured password.
+  const fixtureHome = verifierHome ?? mkdtempSync(join(realpathSync(tmpdir()), 'zarya-dev-auth-browser-'));
+  if (!verifierHome) {
+    try {
+      await provisionDevPassword(join(fixtureHome, '.zarya-local-dev', 'owner-argon2id-v1.json'), Buffer.from(fixturePassword));
+    } catch (error) {
+      rmSync(fixtureHome, { recursive: true });
+      throw error;
+    }
+  }
+  const fixtureBootstrap = `
+    import os from 'node:os';
+    import { syncBuiltinESMExports } from 'node:module';
+    os.homedir = () => ${JSON.stringify(fixtureHome)};
+    syncBuiltinESMExports();
+    ${clockFile ? `const { readFileSync } = await import('node:fs');
+      const now = Date.now; Date.now = () => now() + Number(readFileSync(${JSON.stringify(clockFile)}, 'utf8'));` : ''}
+  `;
+  const bootstrapArgs = ['--import', 'data:text/javascript,' + encodeURIComponent(fixtureBootstrap)];
+  const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', ...bootstrapArgs, program, '--dev-password', ...args],
+    { stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stderr!.setEncoding('utf8').on('data', value => { stderr += value; });
   const closed = new Promise<void>(resolve => { child.once('close', () => resolve()); });
   const stop = async () => {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
     const timer = setTimeout(() => child.kill('SIGKILL'), 2500);
-    try { await closed; } finally { clearTimeout(timer); }
+    try { await closed; }
+    finally {
+      clearTimeout(timer);
+      if (!verifierHome) rmSync(fixtureHome, { recursive: true, force: true });
+    }
   };
   try {
     const info = await new Promise<Info>((resolve, reject) => {
@@ -67,17 +89,34 @@ async function enterSecret(field: Locator, token: string) {
   }, token);
 }
 
-async function enter(page: Page, pilot: Instance, role: 'ownerCode' | 'foreignCode' = 'ownerCode') {
-  const credentials: Record<typeof role, string> = JSON.parse(readFileSync(pilot.info.credentials, 'utf8'));
-  await page.goto(pilot.info.url);
-  await enterSecret(page.getByLabel('Одноразовый код доступа'), credentials[role]);
-  await page.getByRole('button', { name: 'Открыть Workspace' }).click();
+async function submitPassword(page: Page, action: string, value = fixturePassword) {
+  const field = page.getByLabel('Пароль', { exact: true });
+  await enterSecret(field, value);
+  await page.getByRole('button', { name: action, exact: true }).press('Enter');
 }
 
-async function reauthorize(page: Page, pilot: Instance, role: 'ownerCode' | 'foreignCode') {
-  const credentials: Record<typeof role, string> = JSON.parse(readFileSync(pilot.info.credentials, 'utf8'));
-  await enterSecret(page.getByLabel('Новый одноразовый код доступа'), credentials[role]);
-  await page.getByRole('button', { name: 'Проверить новую сессию' }).click();
+async function supplyForeignSession(page: Page, pilot: Instance) {
+  // The password belongs to the owner. Exercise foreign ownership with the
+  // real backend's service-only claim route without putting it in the UI.
+  const { foreignCode } = JSON.parse(readFileSync(pilot.info.credentials, 'utf8'));
+  await page.route('**/session/dev-password', async route => {
+    const response = await route.fetch({
+      url: route.request().url().replace(/dev-password$/, 'claim'),
+      postData: foreignCode,
+    });
+    await route.fulfill({ response });
+  }, { times: 1 });
+}
+
+async function enter(page: Page, pilot: Instance, role: 'ownerCode' | 'foreignCode' = 'ownerCode') {
+  await page.goto(pilot.info.url);
+  if (role === 'foreignCode') await supplyForeignSession(page, pilot);
+  await submitPassword(page, 'Войти');
+}
+
+async function reauthorize(page: Page, pilot: Instance, role: 'ownerCode' | 'foreignCode' = 'ownerCode') {
+  if (role === 'foreignCode') await supplyForeignSession(page, pilot);
+  await submitPassword(page, 'Обновить сессию');
 }
 
 async function expiredPilot() {
@@ -86,13 +125,13 @@ async function expiredPilot() {
   const file = join(directory, 'offset');
   writeFileSync(file, '0');
   try {
-    const instance = await start(children, [], file);
+    const instance = await start(children, [], undefined, file);
     return {
       instance,
       advanceTo(offsetMs: number) { writeFileSync(file, String(offsetMs)); },
       async expire() {
         const first = readFileSync(instance.info.credentials, 'utf8');
-        writeFileSync(file, '61000');
+        writeFileSync(file, '901000');
         process.kill(instance.info.pid, 'SIGUSR2');
         await expect.poll(() => readFileSync(instance.info.credentials, 'utf8') !== first).toBe(true);
       },
@@ -105,7 +144,7 @@ async function expiredPilot() {
 }
 
 async function create(page: Page) {
-  await page.getByRole('button', { name: 'Создать страницу события' }).click();
+  await page.getByRole('button', { name: 'Создать проект сайта' }).click();
   const docs = page.getByRole('region', { name: 'Мои документы' });
   await docs.getByRole('button', { name: 'День открытых мастерских', exact: true }).press('Enter');
   await expect(page.getByTestId('pilot-revision')).not.toBeEmpty();
@@ -252,8 +291,11 @@ test('browser preserves CAS conflict edits and saves only after manual transfer 
     await expect(recovery).toContainText('Ваши правки сохранены в текущей вкладке');
     await recovery.getByText('Как продолжить работу', { exact: true }).press('Enter');
     const myDocuments = recovery.getByRole('button', { name: 'Перейти в «Мои документы»' });
-    second.once('dialog', dialog => dialog.dismiss());
     await myDocuments.press('Enter');
+    const leave = second.getByRole('dialog', { name: 'Выйти в Мои документы?' });
+    await expect(leave.getByRole('button', { name: 'Вернуться к редактированию' })).toBeFocused();
+    await leave.getByRole('button', { name: 'Вернуться к редактированию' }).press('Enter');
+    await expect(myDocuments).toBeFocused();
     await expect(heading).toHaveValue('Мой новый неприменённый заголовок');
     expect(writes).toBe(1);
 
@@ -265,23 +307,28 @@ test('browser preserves CAS conflict edits and saves only after manual transfer 
     });
     await recovery.getByRole('button', { name: 'Скопировать все правки' }).press('Enter');
     await expect(recovery.getByText('Не удалось скопировать.', { exact: false })).toBeVisible();
-    await expect(recovery.getByText('Скопировано в буфер обмена.', { exact: true })).toHaveCount(0);
-    await expect(recovery.getByLabel('Все правки Hero', { exact: true })).toBeFocused();
-    const expectedCopy = 'Заголовок Hero\nМой новый неприменённый заголовок\n\nОсновной текст Hero\nМой конфликтующий текст';
-    await expect(recovery.getByLabel('Все правки Hero', { exact: true })).toHaveValue(expectedCopy);
+    await expect(recovery.getByText('Скопировано в буфер обмена.', { exact: false })).toHaveCount(0);
+    const fallback = recovery.getByLabel('Правки для ручного копирования', { exact: true });
+    await expect(fallback).toBeFocused();
+    const expectedCopy = [{
+      title: 'День открытых мастерских', documentId: winner.document.documentId,
+      hero: { heading: 'Мой новый неприменённый заголовок', body: 'Мой конфликтующий текст' },
+    }];
+    await expect(fallback).toHaveValue(JSON.stringify(expectedCopy, null, 2));
+    expect(await fallback.evaluate((field: HTMLTextAreaElement) => field.selectionEnd - field.selectionStart))
+      .toBe(JSON.stringify(expectedCopy, null, 2).length);
     await second.evaluate(() => Reflect.deleteProperty(navigator.clipboard, 'writeText'));
     await recovery.getByRole('button', { name: 'Скопировать все правки' }).press('Enter');
-    await expect(recovery.getByText('Скопировано в буфер обмена.', { exact: true })).toBeVisible();
+    await expect(recovery.getByRole('status')).toHaveText('Скопировано в буфер обмена. Количество страниц — 1.');
 
-    second.once('dialog', dialog => dialog.accept());
     await myDocuments.press('Enter');
+    await leave.getByRole('button', { name: 'Выйти и удалить черновики' }).press('Enter');
     await second.getByRole('region', { name: 'Мои документы' }).getByRole('button', { name: 'Первое сохранение' }).press('Enter');
     await expect(second.getByTestId('pilot-revision')).toHaveText(winner.document.revisionId);
     await expect(second.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Текст победившей вкладки');
-    const copied = await second.evaluate(() => navigator.clipboard.readText());
-    expect(copied).toBe(expectedCopy);
-    const [, copiedHeading, , , copiedBody] = copied.split('\n');
-    await edit(second, copiedHeading, copiedBody);
+    const copied = JSON.parse(await second.evaluate(() => navigator.clipboard.readText()));
+    expect(copied).toEqual(expectedCopy);
+    await edit(second, copied[0].hero.heading, copied[0].hero.body);
     expect(writes).toBe(1);
     const response = second.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
     await second.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
@@ -295,44 +342,196 @@ test('browser preserves CAS conflict edits and saves only after manual transfer 
   } finally { await cleanup(children); }
 });
 
-test('invalid one-time code format is keyboard-accessible and can be corrected in both forms', async ({ page }) => {
+test('the password-only form supports reveal, Enter and accessible validation in both flows', async ({ page }) => {
   const children: Instance[] = [];
   try {
     const h = await start(children);
-    let claims = 0;
-    page.on('request', request => { if (request.url().endsWith('/session/claim')) claims++; });
+    let attempts = 0;
+    page.on('request', request => { if (request.url().endsWith('/session/dev-password')) attempts++; });
     await page.goto(h.info.url);
-    const originalCode = page.getByLabel('Одноразовый код доступа', { exact: true });
-    const feedback = page.getByRole('alert').filter({ hasText: 'Неверный формат кода' });
-    async function rejectInvalid(field: Locator, expectedClaims: number) {
-      await field.fill('неверный код');
+    const field = page.getByLabel('Пароль', { exact: true });
+    const feedback = page.getByRole('alert').filter({ hasText: 'Вставьте пароль целиком' });
+    await expect(page.getByRole('button', { name: 'Войти', exact: true })).toBeVisible();
+    await expect(page.getByText(/одноразовый код/i)).toHaveCount(0);
+    async function rejectInvalid(expectedAttempts: number) {
+      await enterSecret(field, 'корот');
       await field.press('Enter');
       await expect(feedback).toBeVisible();
       await expect(field).toBeFocused();
       await expect(field).toHaveAttribute('aria-invalid', 'true');
-      await expect(field).toHaveAccessibleDescription(/Неверный формат кода/);
-      expect(claims).toBe(expectedClaims);
+      await expect(field).toHaveAccessibleDescription(/Вставьте пароль целиком.*12–256 байт UTF-8/);
+      expect(attempts).toBe(expectedAttempts);
     }
-    await rejectInvalid(originalCode, 0);
-    const first = readFileSync(h.info.credentials, 'utf8');
-    await enterSecret(originalCode, JSON.parse(first).ownerCode);
+    await rejectInvalid(0);
+    await enterSecret(field, fixturePassword);
     await expect(feedback).toHaveCount(0);
-    await expect(originalCode).not.toHaveAttribute('aria-invalid');
-    await originalCode.press('Enter');
+    await page.getByRole('button', { name: 'Показать пароль' }).press('Enter');
+    await expect(field).toHaveAttribute('type', 'text');
+    await page.getByRole('button', { name: 'Скрыть пароль' }).press('Enter');
+    await expect(field).toHaveAttribute('type', 'password');
+
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/session/dev-password', async route => {
+      await gate;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await field.press('Enter');
+      await expect(page.getByRole('status').filter({ hasText: 'Проверяем пароль' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Войти', exact: true })).toBeDisabled();
+    } finally { release(); }
     await create(page);
+
     await page.getByText('Повторная авторизация', { exact: true }).press('Enter');
-    const replacement = page.getByLabel('Новый одноразовый код доступа', { exact: true });
-    await rejectInvalid(replacement, 1);
-    process.kill(h.info.pid, 'SIGUSR2');
-    await expect.poll(() => readFileSync(h.info.credentials, 'utf8') !== first).toBe(true);
-    await enterSecret(replacement, JSON.parse(readFileSync(h.info.credentials, 'utf8')).ownerCode);
+    await expect(page.getByText(/одноразовый код/i)).toHaveCount(0);
+    await rejectInvalid(1);
+    await enterSecret(field, fixturePassword);
     await expect(feedback).toHaveCount(0);
-    await expect(replacement).not.toHaveAttribute('aria-invalid');
-    await replacement.press('Enter');
+    await expect(field).not.toHaveAttribute('aria-invalid');
+    await field.press('Enter');
     await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
-    expect(claims).toBe(2);
+    expect(attempts).toBe(2);
   } finally { await cleanup(children); }
 });
+
+test('the password form reports wrong credentials and temporary rate limiting', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const h = await start(children);
+    await page.goto(h.info.url);
+    const field = page.getByLabel('Пароль', { exact: true });
+    const alert = page.locator('.live-access [role=alert]');
+    await enterSecret(field, 'synthetic-wrong-test-passphrase');
+    await field.press('Enter');
+    await expect(alert).toHaveText(/парол/i);
+    await evidence(page, info, 'login-wrong-password');
+    await expect(field).toBeFocused();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (attempt > 0) await submitPassword(page, 'Войти', 'synthetic-wrong-test-passphrase');
+      await expect(alert).toHaveText('Пароль не подошёл. Введите его ещё раз.');
+      await expect(field).toHaveAccessibleDescription('Пароль не подошёл. Введите его ещё раз.');
+      await expect(field).toHaveAttribute('aria-invalid', 'true');
+      await expect(field).toBeFocused();
+      await expect(field).toHaveValue('');
+      await expect(field).toHaveAttribute('type', 'password');
+    }
+    await submitPassword(page, 'Войти');
+    await expect(field).toHaveAccessibleDescription('Слишком много попыток. Повторите через минуту.');
+    await expect(field).not.toHaveAttribute('aria-invalid');
+    await expect(field).toBeFocused();
+    await expect(page.getByRole('region', { name: 'Мои документы' })).toHaveCount(0);
+  } finally { await cleanup(children); }
+});
+
+test('password transport failure informs the user without marking the password invalid or stealing focus', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const h = await start(children);
+    await page.goto(h.info.url);
+    const field = page.getByLabel('Пароль', { exact: true });
+    const theme = page.getByLabel('Тема оболочки');
+    let complete = () => {};
+    const pending = new Promise<void>(resolve => { complete = resolve; });
+    await page.route('**/session/dev-password', async route => {
+      await pending;
+      await route.abort('internetdisconnected');
+    }, { times: 1 });
+    try {
+      await enterSecret(field, fixturePassword);
+      await field.press('Enter');
+      await expect(page.getByRole('button', { name: 'Войти', exact: true })).toBeDisabled();
+      await theme.focus();
+    } finally { complete(); }
+    await expect(field).toHaveAccessibleDescription('Не удалось связаться с сервером. Проверьте соединение и повторите попытку.');
+    await expect(field).not.toHaveAttribute('aria-invalid');
+    await expect(field).toHaveValue('');
+    await expect(theme).toBeFocused();
+
+    await page.route('**/session/dev-password', route => route.abort('internetdisconnected'), { times: 1 });
+    await enterSecret(field, fixturePassword);
+    await field.press('Enter');
+    await expect(field).toHaveAccessibleDescription(/Не удалось связаться с сервером/);
+    await expect(field).toBeFocused();
+
+    await submitPassword(page, 'Войти');
+    await expect(page.getByRole('region', { name: 'Мои документы' })).toBeVisible();
+  } finally { await cleanup(children); }
+});
+
+test('password input and paste use the 12–256 UTF-8 byte limits without truncating input', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const h = await start(children);
+    let requests = 0;
+    page.on('request', req => { if (req.url().endsWith('/session/dev-password')) requests++; });
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: h.info.url });
+    await page.goto(h.info.url);
+    const field = page.getByLabel('Пароль', { exact: true });
+    async function paste(value: string) {
+      await page.evaluate(value => navigator.clipboard.writeText(value), value);
+      await field.focus();
+      await page.keyboard.press('ControlOrMeta+a');
+      await page.keyboard.press('ControlOrMeta+v');
+      await expect(field).toHaveValue(value);
+    }
+    const lengthHint = /Вставьте пароль целиком.*12–256 байт UTF-8/;
+    await field.pressSequentially('a'.repeat(11));
+    await field.press('Enter');
+    await expect(field).toHaveAccessibleDescription(lengthHint);
+    await expect(field).toHaveValue('a'.repeat(11));
+    expect(requests).toBe(0);
+
+    for (const [i, value] of ['a'.repeat(12), 'ё'.repeat(6), '😀'.repeat(64)].entries()) {
+      await paste(value);
+      const response = page.waitForResponse(res => res.url().endsWith('/session/dev-password'));
+      await field.press('Enter');
+      expect((await response).status()).toBe(401);
+      await expect(field).toHaveAccessibleDescription(/Пароль не подошёл/);
+      expect(requests).toBe(i + 1);
+    }
+    for (const value of ['a'.repeat(257), '😀'.repeat(64) + 'я']) {
+      await paste(value);
+      await field.press('Enter');
+      await expect(field).toHaveAccessibleDescription(lengthHint);
+      await expect(field).toHaveValue(value);
+      expect(requests).toBe(3);
+    }
+  } finally { await cleanup(children); }
+});
+
+for (const width of [320, 390, 768, 1440]) {
+  test('login error retains visible keyboard focus across themes at ' + width + ' px', async ({ page }, info) => {
+    const children: Instance[] = [];
+    try {
+      const h = await start(children);
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(h.info.url);
+      const field = page.getByLabel('Пароль', { exact: true });
+      const theme = page.getByLabel('Тема оболочки');
+      const shell = page.locator('.zs-platform');
+      const modes = [{ mode: 'light', scheme: 'light' }, { mode: 'dark', scheme: 'dark' },
+        { mode: 'system', scheme: 'light' }, { mode: 'system', scheme: 'dark' }] as const;
+      for (const { mode, scheme } of modes) {
+        await page.emulateMedia({ colorScheme: scheme });
+        await theme.selectOption(mode);
+        await expect(shell).toHaveAttribute('data-zarya-scheme', scheme);
+        await enterSecret(field, 'synthetic-wrong-test-passphrase');
+        await field.press('Enter');
+        await expect(field).toHaveAccessibleDescription(/Пароль не подошёл/);
+        await expect(field).toBeFocused();
+        await expect(field).toHaveCSS('outline-style', 'solid');
+        expect(await field.evaluate(input => getComputedStyle(input).borderColor !== getComputedStyle(input).outlineColor)).toBe(true);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+        if (mode !== 'system' && (width === 320 || width === 1440)) await evidence(page, info, 'login-' + mode);
+        await page.keyboard.press('Tab');
+        await expect(page.getByRole('button', { name: 'Показать пароль' })).toBeFocused();
+        await page.keyboard.press('Shift+Tab');
+        await expect(field).toBeFocused();
+      }
+    } finally { await cleanup(children); }
+  });
+}
 
 test('browser reauthenticates the owner after restart, then recovers the original receipt', async ({ page }) => {
   const children: Instance[] = [];
@@ -414,8 +613,14 @@ test('expired editor session resumes without losing applied work or newer Inspec
     const title = page.getByLabel(/^Заголовок/), body = page.getByLabel(/^Основной текст/);
     await body.fill('Невнесённый текст после окончания сессии');
     await page.getByText('Повторная авторизация', { exact: true }).click();
+    const password = page.getByLabel('Пароль', { exact: true });
+    await submitPassword(page, 'Обновить сессию', 'synthetic-wrong-test-passphrase');
+    await expect(password).toHaveAccessibleDescription(/Пароль не подошёл/);
+    await expect(password).toHaveAttribute('aria-invalid', 'true');
+    await expect(password).toBeFocused();
     await reauthorize(page, pilot.instance, 'foreignCode');
     await expect(page.getByText('Сессию для этой ревизии подтвердить не удалось.')).toBeVisible();
+    await expect(password).not.toHaveAttribute('aria-invalid');
     await reauthorize(page, pilot.instance, 'ownerCode');
     await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
     await expect(title).toHaveValue('Применено до истечения');
@@ -438,7 +643,7 @@ test('expired Workspace session can reauthorize and create a document explicitly
     const list = page.getByRole('region', { name: 'Мои документы' });
     await expect(list.getByText('У вас пока нет документов.')).toBeVisible();
     await pilot.expire();
-    const createButton = page.getByRole('button', { name: 'Создать страницу события' });
+    const createButton = page.getByRole('button', { name: 'Создать проект сайта' });
     let writes = 0;
     page.on('request', request => { if (request.url().endsWith('/commands/create-web-page-project-v1')) writes++; });
     const failed = page.waitForResponse(response => response.url().endsWith('/commands/create-web-page-project-v1'));
@@ -465,8 +670,8 @@ test('Workspace retains an uncertain Create command through session replacement'
     const list = page.getByRole('region', { name: 'Мои документы' });
     await expect(list.getByText('У вас пока нет документов.')).toBeVisible();
     // Age the session before the write so its expiration leaves the receipt window open.
-    pilot.advanceTo(30_000);
-    const createButton = page.getByRole('button', { name: 'Создать страницу события' });
+    pilot.advanceTo(870_000);
+    const createButton = page.getByRole('button', { name: 'Создать проект сайта' });
     const commands: Array<string | null> = [], statusRequests: Array<string | null> = [];
     page.on('request', request => {
       if (request.url().endsWith('/commands/create-web-page-project-v1')) commands.push(request.postData());
@@ -513,7 +718,7 @@ test('an expired Create receipt unlocks the owned list without assuming success 
     const list = page.getByRole('region', { name: 'Мои документы' });
     const refresh = list.getByRole('button', { name: 'Обновить список' });
     const document = list.getByRole('button', { name: 'День открытых мастерских', exact: true });
-    const createButton = page.getByRole('button', { name: 'Создать страницу события' });
+    const createButton = page.getByRole('button', { name: 'Создать проект сайта' });
     const status = page.getByTestId('storage-status');
     const commands: Array<string | null> = [], statusRequests: Array<string | null> = [];
     page.on('request', request => {
@@ -533,7 +738,6 @@ test('an expired Create receipt unlocks the owned list without assuming success 
     expect(committedRevision).toBeDefined();
 
     await pilot.expire();
-    pilot.advanceTo(65_000);
     const receipt = page.getByRole('button', { name: 'Проверить receipt' });
     const refused = page.waitForResponse(response => response.url().endsWith('/status/create-web-page-project-v1'));
     await receipt.click();
@@ -571,7 +775,7 @@ test('an expired Create receipt unlocks the owned list without assuming success 
     await expect(document).toHaveCount(1);
     await document.press('Enter');
     await expect(page.getByTestId('pilot-revision')).toHaveText(committedRevision!);
-    await expect(status).toHaveText('Открыта подтверждённая ревизия');
+    await expect(status).toHaveText(/Исход операции не подтверждён/);
     expect(commands).toHaveLength(1);
     expect(statusRequests).toEqual([commands[0], commands[0], commands[0]]);
   } finally { await pilot.close(); }
@@ -619,7 +823,6 @@ for (const concurrentSave of [false, true]) {
       await page.getByLabel(/^Заголовок/).fill('Неприменённый заголовок');
       await page.getByLabel(/^Основной текст/).fill('Неприменённый текст');
       await pilot.expire();
-      pilot.advanceTo(65_000);
       const check = page.getByRole('button', { name: 'Проверить receipt' });
       await check.click();
       await expect(check).toBeDisabled();
@@ -635,21 +838,202 @@ for (const concurrentSave of [false, true]) {
       await page.getByRole('button', { name: 'К моим документам', exact: true }).click();
       const recovery = page.getByRole('region', { name: 'Правки после истечения receipt' });
       await recovery.locator('summary').click();
-      await expect(recovery.getByLabel('Все правки Hero')).toHaveValue(
-        'Ввод в Inspector\nЗаголовок Hero\nНеприменённый заголовок\n\nОсновной текст Hero\nНеприменённый текст' +
-        '\n\nПрименённые правки\nЗаголовок Hero\nПрименённый заголовок\n\nОсновной текст Hero\nПрименённый текст',
-      );
+      const [recovered] = JSON.parse(await recovery.getByLabel('Правки для ручного копирования').inputValue());
+      expect(recovered.revisionId).toBe(original);
+      expect(recovered.draft.hero).toEqual({ heading: 'Неприменённый заголовок', body: 'Неприменённый текст' });
+      expect(recovered.applied.hero.heading).toBe('Применённый заголовок');
+      expect(recovered.applied.hero.body.text).toBe('Применённый текст');
       const list = page.getByRole('region', { name: 'Мои документы' });
       await list.getByRole('button', { name: 'Обновить список' }).click();
       await list.getByRole('button', { name: concurrentSave ? 'Подтверждённая конкурентная правка' : 'Применённый заголовок', exact: true }).click();
       await expect(page.getByTestId('pilot-revision')).toHaveText(winnerRevision!);
       await expect(recovery).toBeVisible();
       await expect(save).toBeDisabled();
+      await page.getByRole('button', { name: 'К моим документам', exact: true }).click();
+      const proof = page.waitForResponse(r => r.url().endsWith('/recovery/save-web-page-v1'));
+      await page.getByRole('button', { name: 'Сверить исходную операцию' }).press('Enter');
+      const result = await (await proof).json();
+      if (concurrentSave) {
+        expect(result.result.kind).toBe('operation-rejected');
+        expect(result.result).not.toHaveProperty('receipt');
+        await expect(page.getByText('Подтверждено: исходная операция отклонена. Записи не было.')).toBeFocused();
+      } else {
+        expect(result.result).toMatchObject({ kind: 'operation-recovered', receipt: { document: { revisionId: winnerRevision } } });
+        await expect(page.getByText(/Исходная операция подтверждена/)).toBeFocused();
+      }
+      await expect(recovery).toBeVisible();
       expect(commands).toHaveLength(1);
       expect(statusRequests).toEqual([commands[0], commands[0]]);
     } finally { await pilot.close(); }
   });
 }
+
+for (const operation of ['add-web-page-document-v1', 'save-site-manifest-v1', 'save-site-shell-v1'] as const) {
+  test('real receipt deadline for ' + operation + ' preserves drafts and reopens the committed revision', async ({ page }, info) => {
+    test.setTimeout(115_000);
+    const children: Instance[] = [];
+    try {
+      const server = await start(children);
+      await enter(page, server);
+      await create(page);
+      const docs = page.getByRole('region', { name: 'Мои документы' });
+      const pages = page.getByRole('navigation', { name: 'Страницы проекта' });
+      const original = (await page.getByTestId('pilot-revision').textContent())!;
+      await edit(page, 'Применённый черновик A', 'Применённый текст A');
+      await page.getByLabel(/^Основной текст/).fill('Неприменённый черновик A · 😀');
+      const shell = operation === 'save-site-shell-v1';
+      const structure = operation === 'save-site-manifest-v1';
+      if (structure || shell) {
+        await pages.getByRole('button', { name: 'Структура сайта' }).press('Enter');
+        if (shell) {
+          await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+          await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+          await page.getByRole('button', { name: 'Вернуться в Editor' }).click();
+          await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Header', exact: true }).press('Enter');
+          await page.getByLabel('Название сайта').fill('Сохранённая оболочка');
+          await page.getByLabel('Подтверждаю изменение общих компонентов').check();
+        } else {
+          await page.getByRole('textbox', { name: 'Slug', exact: true }).fill('new-route');
+        }
+      }
+
+      const commands: Array<string | null> = [], checks: Array<string | null> = [];
+      page.on('request', request => {
+        if (request.url().endsWith('/commands/' + operation)) commands.push(request.postData());
+        if (request.url().endsWith('/status/' + operation)) checks.push(request.postData());
+      });
+      let commitTime = 0, committedProject = '', addedDocument = '';
+      const commandPath = '**/commands/' + operation, statusPath = '**/status/' + operation;
+      await page.route(commandPath, async route => {
+        const response = await route.fetch({ maxRetries: 0 });
+        expect(response.status()).toBe(200);
+        const result = (await response.json()).result;
+        expect(result.kind).toBe('committed');
+        committedProject = result.receipt.revision.id;
+        addedDocument = result.receipt.document?.documentId ?? '';
+        commitTime = Date.now();
+        await route.abort('failed');
+      }, { times: 1 });
+      const action = page.getByRole('button', {
+        name: shell ? 'Сохранить Site Shell' : structure ? 'Сохранить структуру' : 'Добавить страницу', exact: true,
+      });
+      await action.click();
+      const status = page.getByTestId('storage-status');
+      await expect(status).toContainText('Исход сохранения неизвестен');
+      expect(committedProject).not.toBe('');
+      expect(commitTime).toBeGreaterThan(0);
+
+      const check = page.getByRole('button', { name: 'Проверить receipt' });
+      await page.route(statusPath, route => route.abort('internetdisconnected'), { times: 1 });
+      await check.click();
+      await expect(status).toContainText('Исход сохранения неизвестен');
+      await expect(check).toBeEnabled();
+      await expect(action).toBeDisabled();
+
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, 65_100 - (Date.now() - commitTime))));
+      const checkReceipt = page.waitForResponse(response => response.url().endsWith('/status/' + operation));
+      await check.click();
+      const expired = await checkReceipt;
+      const result = (await expired.json()).result;
+      const report = { operation, secondsSinceCommit: (Date.now() - commitTime) / 1000, http: expired.status(), kind: result.kind, commands: commands.length, statusRequests: checks.length };
+      writeFileSync(info.outputPath('deadline.json'), JSON.stringify(report, null, 2));
+      expect(report.secondsSinceCommit).toBeGreaterThanOrEqual(65);
+      expect(expired.status()).toBe(410);
+      expect(result.kind).toBe('receipt-expired');
+      expect(result.receipt).toBeUndefined();
+      expect(result.operationStatus).toBeUndefined();
+      await expect(status).toContainText('Срок проверки receipt истёк. Исход операции не подтверждён.');
+      await expect(check).toHaveCount(0);
+      await page.getByRole('button', { name: 'К моим документам', exact: true }).click();
+
+      const recovery = page.getByRole('region', { name: 'Правки после истечения receipt' });
+      await recovery.locator('summary').click();
+      const savedDraft = JSON.parse(await recovery.getByLabel('Правки для ручного копирования').inputValue());
+      const [entry] = Array.isArray(savedDraft) ? savedDraft : savedDraft.documents;
+      expect(entry.revisionId).toBe(original);
+      expect(entry.applied.hero.heading).toBe('Применённый черновик A');
+      expect(entry.draft.hero.body).toBe('Неприменённый черновик A · 😀');
+      if (structure) expect(Object.values(savedDraft.structure.pages)).toContainEqual({ slug: 'new-route' });
+      if (shell) expect(savedDraft.shell.header.siteName).toBe('Сохранённая оболочка');
+
+      const proof = page.waitForResponse(r => r.url().endsWith('/recovery/' + operation));
+      await page.getByRole('button', { name: 'Сверить исходную операцию' }).press('Enter');
+      const confirmation = await proof;
+      expect(confirmation.status()).toBe(200);
+      expect(confirmation.request().postData()).toBe(commands[0]);
+      expect((await confirmation.json()).result).toMatchObject({ kind: 'operation-recovered', receipt: {
+        revision: { id: committedProject }, ...(addedDocument ? { document: { documentId: addedDocument } } : {}),
+      } });
+      await expect(page.getByText(/Исходная операция подтверждена/)).toBeFocused();
+      if (addedDocument) await expect(docs.getByRole('button', { name: 'Вторая страница события', exact: true })).toHaveCount(1);
+      await docs.getByRole('button', { name: 'День открытых мастерских', exact: true }).click();
+      await page.getByText('Подтверждённая ревизия', { exact: true }).click();
+      const locator = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(locator.revision.id).toBe(committedProject);
+      await expect(page.getByTestId('pilot-revision')).toHaveText(original);
+      await expect(recovery).toBeVisible();
+      expect(commands).toHaveLength(1);
+      expect(checks).toEqual([commands[0], commands[0]]);
+    } finally { await cleanup(children); }
+  });
+}
+
+test('a failed Preview-to-Editor read keeps Preview open and never saves to the previously active page', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    await enter(page, server);
+    await create(page);
+    const pages = page.getByRole('navigation', { name: 'Страницы проекта' });
+    await pages.getByRole('button', { name: 'Добавить страницу' }).click();
+    await expect(pages.getByRole('button', { name: 'Вторая страница события' })).toHaveAttribute('aria-current', 'page');
+    await pages.getByRole('button', { name: 'Добавить страницу' }).click();
+    await expect(pages.getByRole('button', { name: 'Страница события 3' })).toHaveAttribute('aria-current', 'page');
+    await pages.getByRole('button', { name: 'Структура сайта' }).click();
+    await page.getByRole('list', { name: 'Порядок страниц' }).getByRole('listitem')
+      .filter({ has: page.locator('input[value="День открытых мастерских"]') }).getByRole('radio', { name: 'Главная' }).check();
+    await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+    await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+    await page.getByRole('button', { name: 'К Workspace' }).click();
+    await page.getByRole('region', { name: 'Мои документы' }).getByRole('button', { name: 'День открытых мастерских', exact: true }).click();
+    await expect(pages.getByRole('button', { name: 'День открытых мастерских', exact: true })).toHaveAttribute('aria-current', 'page');
+    await pages.getByRole('button', { name: 'Структура сайта' }).click();
+    await page.getByRole('button', { name: 'Preview сайта', exact: true }).click();
+    const preview = page.getByRole('region', { name: 'Preview сайта' });
+    await expect(preview.locator('article').getByRole('heading', { name: 'День открытых мастерских', exact: true })).toBeVisible();
+    const readPath = '/commands/read-web-page-v1';
+    const loaded = page.waitForResponse(r => r.url().endsWith(readPath));
+    await preview.getByRole('link', { name: 'Вторая страница события' }).click();
+    const previewRead = await loaded;
+    expect(previewRead.status()).toBe(200);
+    const target = JSON.parse(previewRead.request().postData()!);
+    await expect(preview.locator('article').getByRole('heading', { name: 'Вторая страница события' })).toBeVisible();
+    await page.route('**' + readPath, route => route.fulfill({ status: 503,
+      json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY', outcome: 'NOT_ADMITTED' },
+    }), { times: 1 });
+    const failed = page.waitForResponse(r => r.url().endsWith(readPath) && r.status() === 503);
+    const open = preview.getByRole('button', { name: 'Редактировать эту страницу' });
+    await open.press('Enter');
+    expect(JSON.parse((await failed).request().postData()!)).toEqual(target);
+    await expect(page.getByTestId('storage-status')).toHaveText('Не удалось открыть указанную ревизию.');
+    await evidence(page, info, 'preview-open-refused');
+    await expect(preview).toBeVisible();
+    const saves = page.getByRole('button', { name: 'Сохранить', exact: true });
+    await expect(saves).toHaveCount(0);
+
+    const reopened = page.waitForResponse(r => r.url().endsWith(readPath) && r.status() === 200);
+    await open.press('Enter');
+    expect(JSON.parse((await reopened).request().postData()!)).toEqual(target);
+    await expect(pages.getByRole('button', { name: 'Вторая страница события' })).toHaveAttribute('aria-current', 'page');
+    await edit(page, 'Сохранить только в B');
+    const saveResponse = page.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+    await saves.click();
+    const written = await saveResponse;
+    expect(written.status()).toBe(200);
+    expect((await written.json()).result.receipt.document.documentId).toBe(target.documentId);
+  } finally { await cleanup(children); }
+});
+
 
 test('document discovery exposes bounded loading and error states and supports safe retry', async ({ page }) => {
   const children: Instance[] = [];
@@ -697,7 +1081,7 @@ for (const width of [1440, 768, 390, 320]) {
         const fits = async () => expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
         await fits();
         await create(page);
-        await expect(page.getByRole('heading', { level: 1, name: 'Страница события' })).toBeFocused();
+        await expect(page.getByRole('heading', { level: 1, name: 'День открытых мастерских' })).toBeFocused();
         await edit(page, 'Новая программа');
         await page.getByRole('button', { name: 'Preview', exact: true }).press('Enter');
         const preview = page.getByRole('region', { name: 'Preview WebPage' });
@@ -721,4 +1105,1620 @@ for (const width of [1440, 768, 390, 320]) {
       } finally { await cleanup(children); }
     });
   }
+}
+
+test('two pages retain independent drafts and reopen the same revisions after a server restart', async ({ browser, page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await enter(page, server);
+    const genesisResponse = page.waitForResponse(r => r.url().endsWith('/commands/create-web-page-project-v1'));
+    await create(page);
+    const genesis = (await (await genesisResponse).json()).result.receipt;
+    const nav = page.getByRole('navigation', { name: 'Страницы проекта' });
+    const first = 'День открытых мастерских', second = 'Вторая страница события';
+
+    await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Hero', exact: true }).press('Enter');
+    await page.getByLabel(/^Заголовок/).fill('Первая страница · заголовок');
+    const addedResponse = page.waitForResponse(r => r.url().endsWith('/commands/add-web-page-document-v1'));
+    await nav.getByRole('button', { name: 'Добавить страницу' }).press('Enter');
+    await expect(nav.getByRole('button', { name: second })).toHaveAttribute('aria-current', 'page');
+    const added = (await (await addedResponse).json()).result.receipt;
+    expect(added.projectId).toBe(genesis.projectId);
+    expect(added.document.documentId).not.toBe(genesis.document.documentId);
+    expect(added.parentRevisionId).toBe(genesis.revision.id);
+    expect(pinned(added.document)).toEqual(pinned(genesis.document));
+
+    const save = async (target: Page) => {
+      const response = target.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+      await target.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+      await expect(target.getByRole('status')).toHaveText('Сохранено');
+      const saved = await response;
+      return { receipt: (await saved.json()).result.receipt,
+        bytes: Buffer.from(JSON.parse(saved.request().postData()!).payload, 'utf8') };
+    };
+    const secondTitle = 'Расписание и участники';
+    await edit(page, secondTitle, 'Текст второй страницы');
+    await page.getByRole('button', { name: 'Preview', exact: true }).press('Enter');
+    await expect(page.getByRole('region', { name: 'Preview WebPage' }).getByRole('heading', { name: secondTitle })).toBeVisible();
+    const savedSecond = await save(page);
+    await expect(nav.getByRole('button', { name: secondTitle })).toHaveAttribute('aria-current', 'page');
+    await page.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    const leave = page.getByRole('dialog', { name: 'Выйти в Мои документы?' });
+    await expect(leave.getByRole('list', { name: 'Изменённые страницы' })).toContainText(first);
+    await expect(leave.getByRole('list', { name: 'Изменённые страницы' })).not.toContainText(secondTitle);
+    await expect(leave.getByText('Черновики хранятся только в текущей вкладке.', { exact: false })).toBeVisible();
+    await leave.getByRole('button', { name: 'Вернуться к редактированию' }).press('Enter');
+    await expect(nav.getByRole('button', { name: secondTitle })).toHaveAttribute('aria-current', 'page');
+    await nav.getByRole('button', { name: first }).press('Enter');
+    const firstTitle = 'Первая страница · заголовок';
+    await expect(page.getByLabel(/^Заголовок/)).toHaveValue(firstTitle);
+    await expect(page.getByRole('button', { name: 'Сохранить', exact: true })).toBeDisabled();
+    await edit(page, firstTitle, 'Текст первой страницы');
+    const savedFirst = await save(page);
+    expect(savedFirst.receipt.parentRevisionId).toBe(savedSecond.receipt.revision.id);
+    await expect(nav.getByRole('button', { name: firstTitle })).toHaveAttribute('aria-current', 'page');
+    const third = page.waitForResponse(r => r.url().endsWith('/commands/add-web-page-document-v1'));
+    await nav.getByRole('button', { name: 'Добавить страницу' }).press('Enter');
+    await expect(nav.getByRole('button', { name: 'Страница события 3' })).toHaveAttribute('aria-current', 'page');
+    const thirdReceipt = (await (await third).json()).result.receipt;
+    expect(thirdReceipt.parentRevisionId).toBe(savedFirst.receipt.revision.id);
+    await evidence(page, info, 'multipage-editor-desktop');
+
+    await page.close();
+    await server.close();
+    const restarted = await start(children, ['--resume', server.info.state]);
+    const mobile = await browser.newPage({ viewport: { width: 390, height: 900 } });
+    await enter(mobile, restarted);
+    const workspace = mobile.getByRole('region', { name: 'Мои документы' });
+    const project = workspace.getByRole('region', { name: 'Проект сайта 1' });
+    await expect(project.getByRole('button', { name: firstTitle })).toBeVisible();
+    await expect(project.getByRole('button', { name: secondTitle })).toBeVisible();
+    await expect(project.getByRole('button', { name: 'Страница события 3' })).toBeVisible();
+    await evidence(mobile, info, 'multipage-workspace-mobile');
+    for (const [title, text, { receipt, bytes }] of [
+      [firstTitle, 'Текст первой страницы', savedFirst], [secondTitle, 'Текст второй страницы', savedSecond],
+    ] as const) {
+      const read = mobile.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1'));
+      const buttons = title === firstTitle ? project : mobile.getByRole('navigation', { name: 'Страницы проекта' });
+      await buttons.getByRole('button', { name: title }).press('Enter');
+      await expect(mobile.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+      await expect(mobile.getByTestId('pilot-digest')).toHaveText(receipt.document.sha256);
+      const opened = (await (await read).json()).result;
+      expect(opened.projectRevision.id).toBe(thirdReceipt.revision.id);
+      expect(Buffer.from(opened.document.payload, 'base64')).toEqual(bytes);
+      expect(createHash('sha256').update(bytes).digest('hex')).toBe(receipt.document.sha256);
+      expect(pinned(opened.document)).toEqual(pinned(receipt.document));
+      await mobile.getByRole('button', { name: 'Preview', exact: true }).press('Enter');
+      const preview = mobile.getByRole('region', { name: 'Preview WebPage' });
+      await expect(preview.getByRole('heading', { name: title })).toBeVisible();
+      await expect(preview.getByText(text)).toBeVisible();
+    }
+    for (const width of [320, 768, 390]) {
+      await mobile.setViewportSize({ width, height: 900 });
+      await expect(mobile.getByRole('navigation', { name: 'Страницы проекта' })).toBeVisible();
+      await expect(mobile.getByRole('button', { name: 'Добавить страницу' })).toBeVisible();
+      await expect.poll(() => mobile.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    }
+    await evidence(mobile, info, 'multipage-preview-mobile');
+    await mobile.getByRole('button', { name: 'В редактор' }).press('Enter');
+    await edit(mobile, 'Продолжение второй страницы');
+    const continued = await save(mobile);
+    expect(continued.receipt.document.documentId).toBe(savedSecond.receipt.document.documentId);
+    expect(continued.receipt.document.revisionId).not.toBe(savedSecond.receipt.document.revisionId);
+    const foreign = await browser.newPage();
+    await enter(foreign, restarted, 'foreignCode');
+    await expect(foreign.getByRole('region', { name: 'Мои документы' }).getByText('У вас пока нет документов.')).toBeVisible();
+    await foreign.close();
+    await mobile.close();
+  } finally { await cleanup(children); }
+});
+
+test('late receipt preserves both page drafts and a stale project head cannot save a different page', async ({ page, browser }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children, ['--test-drop-edit']);
+    await enter(page, server);
+    await create(page);
+    const nav = page.getByRole('navigation', { name: 'Страницы проекта' });
+    const first = nav.getByRole('button', { name: 'День открытых мастерских' });
+    await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Hero', exact: true }).press('Enter');
+    await page.getByLabel(/^Заголовок/).fill('Черновик первой страницы');
+    await nav.getByRole('button', { name: 'Добавить страницу' }).press('Enter');
+    await expect(nav.getByRole('button', { name: 'Вторая страница события' })).toHaveAttribute('aria-current', 'page');
+    let writes = 0;
+    page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v1')) writes++; });
+
+    await edit(page, 'Вторая · подтверждённая');
+    await page.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+    await expect(page.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+    await expect(first).toBeDisabled();
+    await edit(page, 'Вторая · более новая правка');
+    const recovery = page.waitForResponse(r => r.url().endsWith('/status/save-web-page-v1'));
+    await page.getByRole('button', { name: 'Проверить receipt' }).press('Enter');
+    const { receipt } = (await (await recovery).json()).result;
+    await expect(page.getByTestId('storage-status')).toContainText('Изменено · предыдущая ревизия подтверждена по receipt');
+    await expect(page.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    await expect(page.getByLabel(/^Заголовок/)).toHaveValue('Вторая · более новая правка');
+    expect(writes).toBe(1);
+
+    await first.press('Enter');
+    await expect(page.getByLabel(/^Заголовок/)).toHaveValue('Черновик первой страницы');
+    await expect(page.getByRole('button', { name: 'Сохранить', exact: true })).toBeDisabled();
+    await page.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    const exit = page.getByRole('dialog', { name: 'Выйти в Мои документы?' });
+    await expect(exit.getByRole('list', { name: 'Изменённые страницы' }).getByRole('listitem')).toHaveCount(2);
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('button', { name: 'К Workspace' })).toBeFocused();
+    await expect(first).toHaveAttribute('aria-current', 'page');
+
+    const previousAccess = readFileSync(server.info.credentials, 'utf8');
+    process.kill(server.info.pid, 'SIGUSR2');
+    await expect.poll(() => readFileSync(server.info.credentials, 'utf8') !== previousAccess).toBe(true);
+    const otherTab = await browser.newPage();
+    try {
+      await enter(otherTab, server);
+      await otherTab.getByRole('region', { name: 'Мои документы' }).getByRole('button', { name: 'Вторая · подтверждённая' }).press('Enter');
+      await edit(otherTab, 'Вторая · сохранение из другой вкладки');
+      await otherTab.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+      await expect(otherTab.getByTestId('storage-status')).toHaveText('Сохранено');
+      await edit(page, 'Черновик первой страницы');
+      await page.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+      await expect(page.getByTestId('storage-status')).toHaveText('Конфликт ревизий');
+      await expect(page.getByLabel(/^Заголовок/)).toHaveValue('Черновик первой страницы');
+      await nav.getByRole('button', { name: 'Вторая · подтверждённая', exact: true }).press('Enter');
+      await expect(page.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Вторая · более новая правка');
+      await expect(page.getByRole('button', { name: 'Сохранить', exact: true })).toBeDisabled();
+      expect(writes).toBe(2);
+    } finally { await otherTab.close(); }
+  } finally { await cleanup(children); }
+});
+
+test('project conflict copies two current drafts and both are restored after restart', async ({ page, browser }, info) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: server.info.url });
+    await enter(page, server);
+    const created = page.waitForResponse(r => r.url().endsWith('/commands/create-web-page-project-v1'));
+    await create(page);
+    const first = (await (await created).json()).result.receipt;
+    const nav = page.getByRole('navigation', { name: 'Страницы проекта' });
+    const titleA = 'День открытых мастерских';
+    const titleB = 'Вторая страница события';
+    const titleC = 'Страница события 3';
+    const pageTitle = (title: string) => page.getByRole('heading', { level: 1, name: title });
+    const choose = async (title: string) => {
+      await nav.getByRole('button', { name: title, exact: true }).press('Enter');
+      await expect(nav.getByRole('button', { name: title, exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(pageTitle(title)).toBeFocused();
+    };
+    const add = async (title: string) => {
+      const response = page.waitForResponse(r => r.url().endsWith('/commands/add-web-page-document-v1'));
+      await nav.getByRole('button', { name: 'Добавить страницу' }).press('Enter');
+      await expect(pageTitle(title)).toBeFocused();
+      const added = await response;
+      return {
+        receipt: (await added.json()).result.receipt,
+        payload: JSON.parse(added.request().postData()!).payload as string,
+      };
+    };
+    const second = await add(titleB);
+    const third = await add(titleC);
+    expect(await nav.getAttribute('aria-describedby')).toBeTruthy();
+    await expect(nav).toHaveAccessibleDescription(/Названия страниц берутся из сохранённых заголовков Hero.*текущей вкладке/);
+
+    const draftA = { heading: 'A · последний ввод', body: 'Первое предложение A. Второе предложение A · é' };
+    const draftB = { heading: 'B · применённый текст', body: 'Новая версия B 🌅' };
+    await choose(titleA);
+    await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Hero', exact: true }).press('Enter');
+    await page.getByLabel(/^Заголовок/).fill('A · промежуточный ввод');
+    await page.getByLabel(/^Основной текст/).fill(draftA.body);
+    await page.getByLabel(/^Заголовок/).fill(draftA.heading);
+    await expect(page.getByTestId('storage-status')).toHaveText('Черновик');
+    await choose(titleB);
+    await edit(page, draftB.heading, draftB.body);
+    await expect(page.getByTestId('storage-status')).toHaveText('Применено в сессии');
+
+    const currentAccess = readFileSync(server.info.credentials, 'utf8');
+    process.kill(server.info.pid, 'SIGUSR2');
+    await expect.poll(() => readFileSync(server.info.credentials, 'utf8') !== currentAccess).toBe(true);
+    const concurrentTitle = 'A · подтверждена другой вкладкой';
+    const otherTab = await page.context().newPage();
+    const docs = (tab: Page) => tab.getByRole('region', { name: 'Мои документы' });
+    const save = async (tab: Page) => {
+      const response = tab.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+      await tab.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+      await expect(tab.getByTestId('storage-status')).toHaveText('Сохранено');
+      const saved = await response;
+      return { receipt: (await saved.json()).result.receipt, payload: JSON.parse(saved.request().postData()!).payload as string };
+    };
+    let winner;
+    try {
+      await enter(otherTab, server);
+      await docs(otherTab).getByRole('button', { name: titleA, exact: true }).press('Enter');
+      await edit(otherTab, concurrentTitle, 'Версия из второй вкладки');
+      winner = await save(otherTab);
+      expect(winner.receipt.document.documentId).toBe(first.document.documentId);
+    } finally { await otherTab.close(); }
+    await page.bringToFront();
+
+    let writes = 0;
+    page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v1')) writes++; });
+    const response = page.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+    await page.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+    const conflict = await response;
+    expect(conflict.status()).toBe(409);
+    expect((await conflict.json()).result.reason).toBe('EXPECTED_REVISION_MISMATCH');
+    await expect(page.getByTestId('storage-status')).toHaveText('Конфликт ревизий');
+    await expect(page.getByTestId('pilot-revision')).toHaveText(second.receipt.document.revisionId);
+    const recovery = page.getByRole('region', { name: 'Восстановление после конфликта' });
+    await recovery.getByText('Как продолжить работу', { exact: true }).press('Enter');
+    await recovery.getByRole('button', { name: 'Скопировать все правки', exact: true }).press('Enter');
+    await expect(recovery.getByRole('status')).toHaveText('Скопировано в буфер обмена. Количество страниц — 2.');
+    const clipboard = await page.evaluate(() => navigator.clipboard.readText());
+    const copied = JSON.parse(clipboard);
+    expect(copied).toEqual([
+      { title: titleA, documentId: first.document.documentId, hero: draftA },
+      { title: titleB, documentId: second.receipt.document.documentId, hero: draftB },
+    ]);
+    expect(clipboard).not.toContain(third.receipt.document.documentId);
+    await expect(page.getByTestId('pilot-revision')).toHaveText(second.receipt.document.revisionId);
+    expect(writes).toBe(1);
+    await evidence(page, info, 'conflict-both-pages-copied');
+
+    await recovery.getByRole('button', { name: 'Перейти в «Мои документы»' }).press('Enter');
+    const leave = page.getByRole('dialog', { name: 'Выйти в Мои документы?' });
+    const affected = leave.getByRole('list', { name: 'Изменённые страницы' }).getByRole('listitem');
+    await expect(affected).toHaveText([
+      titleA + ' ' + first.document.documentId, titleB + ' ' + second.receipt.document.documentId,
+    ]);
+    await expect(leave.getByLabel('Правки для ручного копирования')).toHaveValue(clipboard);
+    await expect(leave.getByRole('button', { name: 'Скопировать все правки' })).toBeVisible();
+    await evidence(page, info, 'exit-lists-two-drafts');
+    await leave.getByRole('button', { name: 'Вернуться к редактированию' }).press('Enter');
+    await expect(leave).not.toBeVisible();
+
+    await choose(titleA);
+    await expect(page.getByLabel(/^Заголовок/)).toHaveValue(draftA.heading);
+    await expect(page.getByLabel(/^Основной текст/)).toHaveValue(draftA.body);
+    await expect(page.getByRole('region', { name: 'Canvas WebPage' })).toContainText(titleA);
+    await choose(titleB);
+    await expect(page.getByRole('region', { name: 'Canvas WebPage' })).toContainText(draftB.heading);
+    await expect(page.getByRole('region', { name: 'Canvas WebPage' })).toContainText(draftB.body);
+    await expect(page.getByRole('button', { name: 'Сохранить', exact: true })).toBeDisabled();
+    expect(writes).toBe(1);
+
+    await page.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    await leave.getByRole('button', { name: 'Выйти и удалить черновики' }).press('Enter');
+    await docs(page).getByRole('button', { name: concurrentTitle, exact: true }).press('Enter');
+    await expect(page.getByTestId('pilot-revision')).toHaveText(winner.receipt.document.revisionId);
+    const a = copied.find((row: { documentId: string }) => row.documentId === first.document.documentId);
+    const b = copied.find((row: { documentId: string }) => row.documentId === second.receipt.document.documentId);
+    await edit(page, a.hero.heading, a.hero.body);
+    expect(writes).toBe(1);
+    const restoredA = await save(page);
+    expect(restoredA.receipt.parentRevisionId).toBe(winner.receipt.revision.id);
+    await choose(titleB);
+    await edit(page, b.hero.heading, b.hero.body);
+    expect(writes).toBe(2);
+    const restoredB = await save(page);
+    expect(restoredB.receipt.parentRevisionId).toBe(restoredA.receipt.revision.id);
+    expect(writes).toBe(3);
+    expect(restoredA.receipt.document.revisionId).not.toBe(winner.receipt.document.revisionId);
+    expect(restoredB.receipt.document.revisionId).not.toBe(second.receipt.document.revisionId);
+
+    await page.close();
+    await server.close();
+    const restarted = await start(children, ['--resume', server.info.state]);
+    const reopened = await browser.newPage({ viewport: { width: 390, height: 900 } });
+    try {
+      await enter(reopened, restarted);
+      const restored = [];
+      for (const [title, saved] of [[draftA.heading, restoredA], [draftB.heading, restoredB], [titleC, third]] as const) {
+        const read = reopened.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1'));
+        const from = title === draftA.heading ? docs(reopened) : reopened.getByRole('navigation', { name: 'Страницы проекта' });
+        await from.getByRole('button', { name: title, exact: true }).press('Enter');
+        const { result } = await (await read).json();
+        const { document, projectRevision } = result;
+        await expect(reopened.getByTestId('pilot-revision')).toHaveText(saved.receipt.document.revisionId);
+        await expect(reopened.getByTestId('pilot-digest')).toHaveText(saved.receipt.document.sha256);
+        expect(projectRevision.id).toBe(restoredB.receipt.revision.id);
+        expect(document.documentId).toBe(saved.receipt.document.documentId);
+        expect(pinned(document)).toEqual(pinned(saved.receipt.document));
+        const bytes = Buffer.from(document.payload, 'base64');
+        expect(bytes).toEqual(Buffer.from(saved.payload, 'utf8'));
+        expect(createHash('sha256').update(bytes).digest('hex')).toBe(document.sha256);
+        await expect(reopened.getByRole('region', { name: 'Canvas WebPage' })).toContainText(title);
+        if (title !== titleC) {
+          await expect(reopened.getByRole('region', { name: 'Canvas WebPage' }))
+            .toContainText(title === draftA.heading ? draftA.body : draftB.body);
+        }
+        restored.push({ title, documentId: document.documentId, revisionId: document.revisionId, sha256: document.sha256 });
+        await evidence(reopened, info, 'after-restart-' + restored.length);
+      }
+      writeFileSync(info.outputPath('recovery.json'), JSON.stringify({
+        conflict: 'EXPECTED_REVISION_MISMATCH', copied, saveRequests: writes,
+        beforeRestore: [winner, second, third].map(entry => entry.receipt.document.revisionId),
+        afterRestart: restored,
+      }, null, 2) + '\n');
+    } finally { await reopened.close(); }
+  } finally { await cleanup(children); }
+});
+
+
+test('persistent DEV password signs in two tabs, revokes only one and reopens after process restart', async ({ page, context }) => {
+  const children: Instance[] = [];
+  const fixtureHome = mkdtempSync(join(realpathSync(tmpdir()), 'zarya-dev-auth-browser-'));
+  const password = Buffer.from(fixturePassword);
+  try {
+    await provisionDevPassword(join(fixtureHome, '.zarya-local-dev', 'owner-argon2id-v1.json'), password);
+    const first = await start(children, [], fixtureHome);
+    await page.goto(first.info.url);
+    await submitPassword(page, 'Войти', 'synthetic-wrong-test-passphrase');
+    await expect(page.getByRole('alert')).toContainText('Пароль не подошёл. Введите его ещё раз.');
+    await submitPassword(page, 'Войти');
+    await create(page);
+    await edit(page, 'Подтверждено через DEV-пароль');
+    await page.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+    await expect(page.getByTestId('storage-status')).toHaveText('Сохранено');
+    await page.getByText('Подтверждённая ревизия', { exact: true }).click();
+    const revision = await page.getByTestId('pilot-revision').innerText();
+    const digest = await page.getByTestId('pilot-digest').innerText();
+
+    const second = await context.newPage();
+    await second.goto(first.info.url);
+    await submitPassword(second, 'Войти');
+    const docs = second.getByRole('region', { name: 'Мои документы' });
+    await expect(docs.getByRole('button', { name: 'Подтверждено через DEV-пароль' })).toBeVisible();
+    await second.getByRole('button', { name: 'Выйти из сессии' }).click();
+    await second.getByRole('dialog', { name: 'Выйти из сессии?' })
+      .getByRole('button', { name: 'Подтвердить выход' }).click();
+    await expect(second.getByLabel('Пароль', { exact: true })).toBeVisible();
+    await edit(page, 'Черновик переживает обновление сессии');
+
+    await first.close();
+    const next = await start(children, ['--resume', first.info.state,
+      '--port', new URL(first.info.url).port], fixtureHome);
+    await expect(page.getByTestId('pilot-revision')).toHaveText(revision);
+    await page.getByText('Повторная авторизация', { exact: true }).click();
+    await submitPassword(page, 'Обновить сессию');
+    await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+    await expect(page.getByTestId('storage-status')).toHaveText('Применено в сессии');
+
+    await second.goto(next.info.url);
+    await submitPassword(second, 'Войти');
+    await docs.getByRole('button', { name: 'Подтверждено через DEV-пароль' }).click();
+    await second.getByText('Подтверждённая ревизия', { exact: true }).click();
+    await expect(second.getByTestId('pilot-revision')).toHaveText(revision);
+    await expect(second.getByTestId('pilot-digest')).toHaveText(digest);
+  } finally {
+    password.fill(0);
+    try { await cleanup(children); }
+    finally { rmSync(fixtureHome, { recursive: true }); }
+  }
+});
+
+test('Professional UI keeps shell contrast and follows Reduced Motion without recoloring Preview', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const h = await start(children);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(h.info.url);
+    const theme = page.getByLabel('Тема оболочки');
+    const password = page.getByLabel('Пароль', { exact: true });
+    const signin = page.getByRole('button', { name: 'Войти', exact: true });
+
+    async function ratio(locator: Locator, foreground: 'color' | 'borderTopColor' | 'outlineColor', backdrop: Locator = locator) {
+      const [fg, bg] = await Promise.all([
+        locator.evaluate((el, property) => getComputedStyle(el)[property], foreground),
+        backdrop.evaluate(el => {
+          for (let node: Element | null = el; node; node = node.parentElement) {
+            const color = getComputedStyle(node).backgroundColor;
+            if (color !== 'transparent' && color !== 'rgba(0, 0, 0, 0)') return color;
+          }
+          throw Error('Missing opaque background');
+        }),
+      ]);
+      const luminance = (value: string) => value.match(/\d+/g)!.slice(0, 3).map(Number)
+        .map(channel => channel / 255).map(channel =>
+          channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+        .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+      const [a, b] = [luminance(fg), luminance(bg)].sort((x, y) => y - x);
+      return (a + 0.05) / (b + 0.05);
+    }
+
+    const shell = page.locator('.zs-platform');
+    for (const scheme of ['light', 'dark']) {
+      await theme.selectOption(scheme);
+      await expect(shell).toHaveAttribute('data-zarya-scheme', scheme);
+      expect(await ratio(signin, 'color'), scheme + ' primary text').toBeGreaterThanOrEqual(4.5);
+      expect(await ratio(password, 'color'), scheme + ' input text').toBeGreaterThanOrEqual(4.5);
+      expect(await ratio(password, 'borderTopColor', shell), scheme + ' input border').toBeGreaterThanOrEqual(3);
+      await signin.focus();
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Shift+Tab');
+      await expect(password).toBeFocused();
+      await expect(password).toHaveCSS('outline-style', 'solid');
+      expect(await ratio(password, 'outlineColor', shell), scheme + ' input focus').toBeGreaterThanOrEqual(3);
+    }
+
+    await submitPassword(page, 'Войти');
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/commands/create-web-page-project-v1', async route => {
+      await gate;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.getByRole('button', { name: 'Создать проект сайта' }).press('Enter');
+      const busy = page.getByTestId('storage-status');
+      await expect(busy).toHaveAttribute('data-state', 'busy');
+      const animation = () => busy.evaluate(el => getComputedStyle(el, '::before').animationName);
+      expect(await animation()).toBe('none');
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      expect(await animation()).toBe('live-request');
+    } finally { release(); }
+
+    await page.getByRole('button', { name: 'День открытых мастерских', exact: true }).press('Enter');
+    await page.getByRole('button', { name: 'Preview', exact: true }).press('Enter');
+    const preview = page.getByRole('region', { name: 'Preview WebPage' }).locator('.zwp-page');
+    for (const scheme of ['dark', 'light']) {
+      await theme.selectOption(scheme);
+      await expect(shell).toHaveAttribute('data-zarya-scheme', scheme);
+      await expect(preview).toHaveCSS('background-color', 'rgb(250, 247, 239)');
+      await expect(preview.getByRole('heading', { name: 'День открытых мастерских' })).toHaveCSS('color', 'rgb(37, 38, 32)');
+      const currentPage = page.getByRole('navigation', { name: 'Страницы проекта' }).locator('[aria-current="page"]');
+      expect(await ratio(currentPage, 'color'), scheme + ' active page text').toBeGreaterThanOrEqual(4.5);
+    }
+  } finally { await cleanup(children); }
+});
+
+for (const width of [1440, 768, 390, 320]) {
+  test('durable site restores ordered navigation and three pinned pages at ' + width, async ({ browser, page }, info) => {
+    const children: Instance[] = [];
+    try {
+      const server = await start(children, width === 1440 ? ['--test-drop-site'] : []);
+      await page.setViewportSize({ width, height: 900 });
+      await enter(page, server);
+      await create(page);
+      const save = async (target: Page) => {
+        const response = target.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+        await target.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+        await expect(target.getByTestId('storage-status')).toHaveText('Сохранено');
+        return (await (await response).json()).result.receipt;
+      };
+      await edit(page, 'Подтверждённый Hero 1', 'Основной текст первой страницы');
+      const first = await save(page);
+      await page.getByRole('button', { name: 'Добавить страницу' }).press('Enter');
+      await expect(page.getByRole('button', { name: 'Вторая страница события' })).toHaveAttribute('aria-current', 'page');
+      await edit(page, 'Подтверждённый Hero 2', 'Основной текст второй страницы');
+      const second = await save(page);
+      const thirdResponse = page.waitForResponse(r => r.url().endsWith('/commands/add-web-page-document-v1'));
+      await page.getByRole('button', { name: 'Добавить страницу' }).press('Enter');
+      await expect(page.getByRole('button', { name: 'Страница события 3' })).toHaveAttribute('aria-current', 'page');
+      const third = (await (await thirdResponse).json()).result.receipt;
+
+      await page.getByRole('button', { name: 'Структура сайта', exact: true }).press('Enter');
+      const theme = page.getByLabel('Тема оболочки');
+      await theme.selectOption('dark');
+      await expect(page.locator('.zs-platform')).toHaveAttribute('data-zarya-scheme', 'dark');
+      await theme.selectOption('light');
+      await expect(page.locator('.zs-platform')).toHaveAttribute('data-zarya-scheme', 'light');
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await theme.selectOption('system');
+      await expect(page.locator('.zs-platform')).toHaveAttribute('data-zarya-mode', 'system');
+      await expect(page.locator('.zs-platform')).toHaveAttribute('data-zarya-scheme', 'dark');
+      const row = (title: string) => page.getByRole('listitem').filter({ has: page.getByRole('textbox', { name: 'Название' }) })
+        .filter({ has: page.locator('input[value="' + title + '"]') });
+      const setup = async (title: string, label: string, slug: string) => {
+        const item = row(title);
+        await item.getByLabel('Slug').fill(slug);
+        await item.getByLabel('Название').fill(label);
+      };
+      await setup('Подтверждённый Hero 1', 'Открытие', ' Event ');
+      await setup('Подтверждённый Hero 2', 'Программа', 'schedule');
+      await setup('Страница события 3', 'Участники', ' Schedule ');
+      const participants = row('Участники').getByRole('textbox', { name: 'Slug' });
+      const saveStructure = page.getByRole('button', { name: 'Сохранить структуру' });
+      await expect(participants).toHaveAccessibleDescription(/уже используется/);
+      await expect(saveStructure).toBeDisabled();
+      await participants.fill('../api');
+      await expect(participants).toHaveAccessibleDescription(/например event-program/);
+      await expect(saveStructure).toBeDisabled();
+      await participants.fill('people');
+      const home = row('Программа');
+      await home.getByRole('radio', { name: 'Главная' }).check();
+      while (await home.getByRole('button', { name: 'Выше', exact: true }).isEnabled()) {
+        await home.getByRole('button', { name: 'Выше', exact: true }).press('Enter');
+        await expect(home).toBeFocused();
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      const order = await page.getByRole('list', { name: 'Порядок страниц' }).getByRole('textbox', { name: 'Название' })
+        .evaluateAll(nodes => nodes.map(node => (node as HTMLInputElement).value));
+      expect(order[0]).toBe('Программа');
+      await expect(page.getByTestId('storage-status')).toHaveCount(0);
+      const receiptEvent = page.waitForResponse(r => r.ok() && r.url().endsWith((width === 1440 ? '/status/' : '/commands/') + 'save-site-manifest-v1'));
+      let refusedStatusBytes: string | null = null;
+      await page.getByRole('button', { name: 'Сохранить структуру' }).press('Enter');
+      if (width === 1440) {
+        await expect(page.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+        await expect(row('Программа').getByLabel('Slug')).toHaveValue('schedule');
+        await page.getByRole('button', { name: 'Вернуться в Editor' }).press('Enter');
+        await edit(page, 'Правка после отправки структуры');
+        await page.getByRole('button', { name: 'Структура сайта', exact: true }).press('Enter');
+        const reconcile = page.getByRole('button', { name: 'Проверить receipt' });
+        await page.route('**/status/save-site-manifest-v1', async route => {
+          refusedStatusBytes = route.request().postData();
+          await route.fulfill({ status: 503, json: {
+            scope: 'C_WEB_PAGE_WORKSPACE_TEST_ONLY', error: 'C_CAPACITY', outcome: 'UNKNOWN_OUTCOME',
+          } });
+        }, { times: 1 });
+        await reconcile.press('Enter');
+        await expect(page.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+        await expect(saveStructure).toBeDisabled();
+        await reconcile.press('Enter');
+        await expect(page.getByTestId('storage-status')).toContainText('результат восстановлен по receipt');
+        await page.getByRole('button', { name: 'Вернуться в Editor' }).press('Enter');
+        await page.getByRole('button', { name: 'Preview', exact: true }).press('Enter');
+        await expect(page.getByRole('region', { name: 'Preview WebPage' })
+          .getByRole('heading', { name: 'Правка после отправки структуры' })).toBeVisible();
+      } else {
+        await expect(page.getByTestId('storage-status')).toHaveText('Структура сохранена');
+      }
+      const receiptResponse = await receiptEvent;
+      if (width === 1440) expect(receiptResponse.request().postData()).toBe(refusedStatusBytes);
+      const saved = (await receiptResponse.json()).result.receipt;
+      expect(saved.site.homeDocumentId).toBe(second.document.documentId);
+      expect(saved.site.pages.map((entry: { title: string }) => entry.title)).toEqual(order);
+      const docs = new Map([first, second, third].map(receipt => [receipt.document.documentId, receipt.document]));
+      for (const entry of saved.site.pages) {
+        const doc = docs.get(entry.documentId)!;
+        expect(entry.revisionId).toBe(doc.revisionId);
+        expect(entry.sha256).toBe(doc.sha256);
+      }
+      await page.close();
+      await server.close();
+
+      const restarted = await start(children, ['--resume', server.info.state]);
+      const fresh = await browser.newPage({ viewport: { width, height: 900 } });
+      await enter(fresh, restarted);
+      let releaseRead = () => {};
+      if (width === 1440) {
+        const held = new Promise<void>(resolve => { releaseRead = resolve; });
+        await fresh.route('**/commands/read-site-manifest-v1', async route => {
+          await held;
+          await route.continue();
+        }, { times: 1 });
+      }
+      const read = fresh.waitForResponse(r => r.url().endsWith('/commands/read-site-manifest-v1'));
+      await fresh.getByRole('button', { name: 'Открыть структуру сайта' }).press('Enter');
+      if (width === 1440) {
+        try {
+          await expect(fresh.getByText('Читаем подтверждённую структуру…')).toBeVisible();
+          await expect(fresh.getByText(/Структура по умолчанию/)).toHaveCount(0);
+          await expect(fresh.getByRole('textbox', { name: 'Slug' })).toHaveCount(0);
+          await expect(fresh.getByRole('button', { name: 'Добавить страницу' })).toBeDisabled();
+        } finally { releaseRead(); }
+      }
+      const reopened = (await (await read).json()).result;
+      expect(reopened.projectRevision.id).toBe(saved.revision.id);
+      expect(reopened.site).toEqual(saved.site);
+      await expect(fresh.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+      await expect(fresh.getByRole('button', { name: 'Preview сайта', exact: true })).toBeEnabled();
+      await evidence(fresh, info, 'persisted-workspace-' + width);
+
+      await fresh.getByRole('button', { name: 'Preview сайта', exact: true }).press('Enter');
+      const site = fresh.getByRole('region', { name: 'Preview сайта' });
+      await expect(site.locator('article').getByRole('heading', { name: 'Подтверждённый Hero 2' })).toBeVisible();
+      await site.getByRole('link', { name: 'Открытие' }).press('Enter');
+      await expect(fresh).toHaveURL(/#\/event$/);
+      await expect(site.locator('article').getByText('Основной текст первой страницы')).toBeVisible();
+      await site.getByRole('link', { name: 'Участники' }).press('Enter');
+      await expect(fresh).toHaveURL(/#\/people$/);
+      await expect(site.locator('article').getByRole('heading', { name: 'Страница события 3' })).toBeVisible();
+      await evidence(fresh, info, 'persisted-preview-' + width);
+      await site.getByRole('link', { name: 'Открытие' }).press('Enter');
+      const editPreviewPage = site.getByRole('button', { name: 'Редактировать эту страницу' });
+      await expect(editPreviewPage).toBeEnabled();
+      await editPreviewPage.press('Enter');
+      await fresh.getByText('Подтверждённая ревизия', { exact: true }).click();
+      await expect(fresh.getByTestId('pilot-revision')).toHaveText(first.document.revisionId);
+      await expect(fresh.getByTestId('pilot-digest')).toHaveText(first.document.sha256);
+      await edit(fresh, 'Следующая ревизия Hero');
+      const next = await save(fresh);
+      expect(next.parentRevisionId).toBe(saved.revision.id);
+      expect(next.document.revisionId).not.toBe(first.document.revisionId);
+      await evidence(fresh, info, 'persisted-editor-' + width);
+      expect(await fresh.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await fresh.close();
+    } finally { await cleanup(children); }
+  });
+}
+
+test('concurrent site write leaves a stale structure draft visible without automatic retry', async ({ browser, page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    await enter(page, server);
+    await create(page);
+    await page.getByRole('button', { name: 'Структура сайта', exact: true }).press('Enter');
+    const other = await browser.newPage();
+    await enter(other, server);
+    await other.getByRole('button', { name: 'День открытых мастерских', exact: true }).press('Enter');
+    await edit(other, 'Локальная правка Hero');
+    await other.getByRole('button', { name: 'Структура сайта', exact: true }).press('Enter');
+    const pageFields = (p: Page) => p.getByRole('list', { name: 'Порядок страниц' });
+    await pageFields(page).getByLabel('Slug').fill('winner');
+    await page.getByRole('button', { name: 'Сохранить структуру' }).press('Enter');
+    await expect(page.getByTestId('storage-status')).toHaveText('Структура сохранена');
+    await pageFields(other).getByLabel('Slug').fill('my-draft');
+    let attempts = 0;
+    other.on('request', request => { if (request.url().endsWith('/commands/save-site-manifest-v1')) attempts++; });
+    await other.getByRole('button', { name: 'Сохранить структуру' }).press('Enter');
+    await expect(other.getByTestId('storage-status')).toContainText('Конфликт ревизий');
+    await expect(pageFields(other).getByLabel('Slug')).toHaveValue('my-draft');
+    await expect(other.getByRole('button', { name: 'Сохранить структуру' })).toBeDisabled();
+    await other.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    const leave = other.getByRole('dialog', { name: 'Выйти в Мои документы?' });
+    const copy = JSON.parse(await leave.getByRole('textbox', { name: 'Правки для ручного копирования' }).inputValue());
+    expect(copy.documents).toHaveLength(1);
+    const id = copy.documents[0].documentId;
+    expect(copy.documents[0].hero.heading).toBe('Локальная правка Hero');
+    expect(copy.structure.pages[id].slug).toBe('my-draft');
+    await other.keyboard.press('Escape');
+    await expect(pageFields(other).getByLabel('Slug')).toHaveValue('my-draft');
+    expect(attempts).toBe(1);
+    await other.close();
+  } finally { await cleanup(children); }
+});
+
+test('a full queue on the initial site save permits one manual retry on the same CAS', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    await enter(page, server);
+    await create(page);
+    await page.getByRole('button', { name: 'Структура сайта', exact: true }).press('Enter');
+    const slug = page.getByRole('textbox', { name: 'Slug' });
+    await slug.fill('draft');
+    const save = page.getByRole('button', { name: 'Сохранить структуру' });
+    const status = page.getByTestId('storage-status');
+
+    const writes: string[] = [];
+    const statusRequests: string[] = [];
+    page.on('request', request => {
+      if (request.url().endsWith('/commands/save-site-manifest-v1')) writes.push(request.postData() ?? '');
+      if (request.url().endsWith('/status/save-site-manifest-v1')) statusRequests.push(request.url());
+    });
+    await page.route('**/commands/save-site-manifest-v1', route => route.fulfill({ status: 503, json: {
+      scope: 'C_WEB_PAGE_WORKSPACE_TEST_ONLY', error: 'C_CAPACITY', outcome: 'UNKNOWN_OUTCOME',
+    } }), { times: 1 });
+    await save.press('Enter');
+    await expect(status).toContainText('Очередь занята');
+    await expect(slug).toHaveValue('draft');
+    await expect(save).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Проверить receipt' })).toHaveCount(0);
+    expect(writes).toHaveLength(1);
+    expect(statusRequests).toEqual([]);
+
+    await slug.fill('draft-revised');
+    const accepted = page.waitForResponse(r => r.ok() && r.url().endsWith('/commands/save-site-manifest-v1'));
+    await save.press('Enter');
+    await expect(status).toHaveText('Структура сохранена');
+    expect(writes).toHaveLength(2);
+    expect(statusRequests).toEqual([]);
+    const [first, second] = writes.map(bytes => JSON.parse(bytes));
+    expect(second.expectedRevision).toEqual(first.expectedRevision);
+    const receipt = (await (await accepted).json()).result.receipt;
+    expect(receipt.parentRevisionId).toBe(first.expectedRevision.id);
+    expect(receipt.site.pages[0].slug).toBe('draft-revised');
+  } finally { await cleanup(children); }
+});
+
+for (const width of [1440, 768, 390, 320]) {
+  test('shared site shell survives restart with unchanged page pins at ' + width, async ({ browser, page }, info) => {
+    const children: Instance[] = [];
+    const usesSheet = width <= 800;
+    try {
+      await page.setViewportSize({ width, height: 900 });
+      const server = await start(children, width === 1440 ? ['--test-drop-shell'] : []);
+      await enter(page, server);
+      await create(page);
+      const pageNavigation = page.getByRole('navigation', { name: 'Страницы проекта' });
+      for (const title of ['Вторая страница события', 'Страница события 3']) {
+        await pageNavigation.getByRole('button', { name: 'Добавить страницу' }).click();
+        await expect(pageNavigation.getByRole('button', { name: title })).toHaveAttribute('aria-current', 'page');
+      }
+      await pageNavigation.getByRole('button', { name: 'Структура сайта' }).click();
+      const pages = page.getByRole('list', { name: 'Порядок страниц' });
+      const titles = ['День открытых мастерских', 'Вторая страница события', 'Страница события 3'];
+      const row = (title: string) => pages.getByRole('listitem').filter({ has: page.locator('input[value="' + title + '"]') });
+      for (const [index, slug] of ['workshops', 'program', 'people'].entries()) {
+        await row(titles[index]).getByLabel('Slug').fill(slug);
+      }
+      await row(titles[0]).getByRole('radio', { name: 'Главная' }).check();
+      const firstSiteResponse = page.waitForResponse(r => r.url().endsWith('/commands/save-site-manifest-v1'));
+      await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+      const firstSite = (await (await firstSiteResponse).json()).result.receipt;
+      await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+      await page.getByRole('button', { name: 'Вернуться в Editor' }).click();
+      const canvas = page.getByRole('region', { name: 'Canvas WebPage' });
+      await canvas.getByRole('button', { name: 'Выбрать Header' }).click();
+      const inspector = usesSheet ? page.getByRole('dialog', { name: 'Inspector' }) : page.getByRole('complementary', { name: 'Inspector WebPage' });
+      await expect(inspector.getByText('Нет изменений.')).toBeVisible();
+      await expect(inspector.getByRole('button', { name: 'Отменить изменения Site Shell' })).toBeDisabled();
+      if (usesSheet) {
+        await page.keyboard.press('Escape');
+        await expect(canvas.getByRole('button', { name: 'Выбрать Header' })).toBeFocused();
+        await canvas.getByRole('button', { name: 'Выбрать Header' }).press('Enter');
+      }
+      await inspector.getByLabel('Название сайта').fill('Открытая студия');
+      const links = inspector.getByRole('list', { name: 'Ссылки Header' });
+      await links.getByRole('listitem').filter({ hasText: titles[1] }).getByRole('button', { name: 'Убрать' }).click();
+      await inspector.getByLabel('Целевая страница').selectOption({ label: titles[1] });
+      await inspector.getByRole('button', { name: 'Добавить ссылку' }).click();
+      const reordered = links.getByRole('listitem').filter({ hasText: titles[1] });
+      await reordered.getByRole('button', { name: 'Выше' }).click();
+      await reordered.getByRole('button', { name: 'Выше' }).press('Enter');
+      await expect(reordered).toBeFocused();
+      await expect(links.getByRole('listitem').first()).toContainText(titles[1]);
+      await expect(inspector.getByRole('region', { name: 'Затронутые страницы' }).getByRole('list').first().getByRole('listitem')).toHaveCount(3);
+      if (usesSheet) {
+        await page.keyboard.press('Escape');
+        await page.getByRole('button', { name: 'Слои', exact: true }).press('Enter');
+      }
+      await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Footer', exact: true }).press('Enter');
+      await inspector.getByLabel('Текст Footer').fill('Практика открытых мастерских');
+      await inspector.getByLabel('Оформление Footer').selectOption('accent');
+      await inspector.getByLabel('Целевая страница').selectOption({ label: titles[2] });
+      await inspector.getByRole('button', { name: 'Добавить ссылку' }).click();
+      await expect(inspector.getByRole('button', { name: 'Сохранить Site Shell' })).toBeDisabled();
+      if (usesSheet) await page.keyboard.press('Escape');
+      await evidence(page, info, 'shell-editor-' + width);
+
+      await pageNavigation.getByRole('button', { name: 'Структура сайта' }).click();
+      await row(titles[1]).getByLabel('Slug').fill('agenda');
+      const renamedResponse = page.waitForResponse(r => r.url().endsWith('/commands/save-site-manifest-v1'));
+      await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+      const renamed = (await (await renamedResponse).json()).result.receipt;
+      await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+      await page.getByRole('button', { name: 'Preview сайта', exact: true }).click();
+      const preview = page.getByRole('region', { name: 'Preview сайта' });
+      const headerNav = preview.getByRole('navigation', { name: 'Навигация Header' });
+      const footerLinks = preview.getByRole('navigation', { name: 'Ссылки Footer' });
+      await expect(preview.getByText('Открытая студия', { exact: true }).first()).toBeVisible();
+      await preview.getByRole('button', { name: 'Tablet', exact: true }).click();
+      await expect(preview.getByRole('button', { name: 'Tablet', exact: true })).toHaveAttribute('aria-pressed', 'true');
+      await preview.getByRole('button', { name: 'Mobile', exact: true }).click();
+      const menu = preview.getByRole('button', { name: 'Меню сайта' });
+      await menu.press('Enter');
+      await expect(headerNav.getByRole('link', { name: titles[1] })).toHaveAttribute('href', '#/agenda');
+      await page.keyboard.press('Escape');
+      await expect(menu).toBeFocused();
+      expect(await menu.evaluate(node => node.matches(':focus-visible'))).toBe(true);
+      expect(await menu.evaluate(node => getComputedStyle(node).outlineColor)).toBe('rgb(135, 71, 38)');
+      await page.getByLabel('Тема оболочки').selectOption('light');
+      await menu.press('Enter');
+      await page.keyboard.press('Escape');
+      expect(await menu.evaluate(node => getComputedStyle(node).outlineColor)).toBe('rgb(135, 71, 38)');
+      await menu.press('Enter');
+      await headerNav.getByRole('link', { name: titles[1] }).press('Enter');
+      await expect(preview.locator('article').getByRole('heading', { name: titles[1] })).toBeVisible();
+      await expect(page).toHaveURL(/#\/agenda$/);
+      await expect(preview.locator('footer[data-site-shell]').getByText('Практика открытых мастерских')).toBeVisible();
+      await footerLinks.getByRole('link', { name: titles[2] }).press('Enter');
+      await expect(preview.locator('article').getByRole('heading', { name: titles[2] })).toBeVisible();
+      await preview.getByRole('link', { name: 'Открытая студия' }).press('Enter');
+      await expect(preview.locator('article').getByRole('heading', { name: titles[0] })).toBeVisible();
+      await evidence(page, info, 'shell-preview-' + width);
+      await page.getByRole('button', { name: 'Вернуться в Editor' }).click();
+      await canvas.getByRole('button', { name: 'Выбрать Header' }).click();
+      await inspector.getByLabel('Подтверждаю изменение общих компонентов').check();
+      const saveEvent = page.waitForResponse(r => r.url().endsWith((width === 1440 ? '/status/' : '/commands/') + 'save-site-shell-v1'));
+      await inspector.getByRole('button', { name: 'Сохранить Site Shell' }).click();
+      if (usesSheet) await page.keyboard.press('Escape');
+      if (width === 1440) {
+        await expect(page.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+        await inspector.getByLabel('Название сайта').fill('Более свежая правка');
+        await page.getByRole('button', { name: 'Проверить receipt' }).click();
+        await expect(inspector.getByLabel('Название сайта')).toHaveValue('Более свежая правка');
+        await expect(page.getByTestId('storage-status')).toContainText('Черновик оболочки');
+      } else {
+        await expect(page.getByTestId('storage-status')).toContainText('Общая оболочка сохранена');
+      }
+      const receipt = (await (await saveEvent).json()).result.receipt;
+      expect(receipt.parentRevisionId).toBe(renamed.revision.id);
+      expect(receipt.revision.id).not.toBe(renamed.revision.id);
+      expect(receipt.shell.header.siteName).toBe('Открытая студия');
+      await page.close();
+      await server.close();
+
+      const resumed = await start(children, ['--resume', server.info.state]);
+      const fresh = await browser.newPage({ viewport: { width, height: 900 } });
+      await enter(fresh, resumed);
+      const readEvent = fresh.waitForResponse(r => r.url().endsWith('/commands/read-site-manifest-v1'));
+      await fresh.getByRole('button', { name: 'Открыть структуру сайта' }).click();
+      const read = (await (await readEvent).json()).result;
+      expect(read.shell).toEqual(receipt.shell);
+      expect(read.site).toEqual(renamed.site);
+      expect(read.projectRevision.id).toBe(receipt.revision.id);
+      for (const pin of firstSite.site.pages) {
+        const after = read.site.pages.find((entry: { documentId: string }) => entry.documentId === pin.documentId);
+        expect(after.sha256).toBe(pin.sha256);
+        expect(after.revisionId).toBe(pin.revisionId);
+      }
+      await expect(fresh.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+      await evidence(fresh, info, 'shell-reopened-' + width);
+      await fresh.getByRole('button', { name: 'Вернуться в Editor' }).click();
+      await fresh.getByRole('region', { name: 'Canvas WebPage' }).getByRole('button', { name: 'Выбрать Header' }).click();
+      const properties = usesSheet ? fresh.getByRole('dialog', { name: 'Inspector' }) : fresh.getByRole('complementary', { name: 'Inspector WebPage' });
+      await properties.getByLabel('Название сайта').fill('Открытая студия 2');
+      await properties.getByLabel('Подтверждаю изменение общих компонентов').check();
+      const nextEvent = fresh.waitForResponse(r => r.url().endsWith('/commands/save-site-shell-v1'));
+      await properties.getByRole('button', { name: 'Сохранить Site Shell' }).click();
+      const next = (await (await nextEvent).json()).result.receipt;
+      expect(next.parentRevisionId).toBe(receipt.revision.id);
+      expect(next.shell.header.siteName).toBe('Открытая студия 2');
+      expect(await fresh.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await fresh.close();
+    } finally { await cleanup(children); }
+  });
+}
+
+test('Shell queue refusal permits an explicit same-CAS save and a later conflict preserves every draft', async ({ page, browser }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    await enter(page, server);
+    await create(page);
+    const goToStructure = (target: Page) => target.getByRole('button', { name: 'Структура сайта', exact: true }).click();
+    const editor = (target: Page) => target.getByRole('button', { name: 'Вернуться в Editor' }).click();
+    const shellInspector = async (target: Page) => {
+      await target.getByRole('region', { name: 'Canvas WebPage' }).getByRole('button', { name: 'Выбрать Header' }).click();
+      return target.getByRole('complementary', { name: 'Inspector WebPage' });
+    };
+    await goToStructure(page);
+    await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+    await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+    await editor(page);
+    const inspector = await shellInspector(page);
+    const name = inspector.getByLabel('Название сайта');
+    const approve = inspector.getByLabel('Подтверждаю изменение общих компонентов');
+    const save = inspector.getByRole('button', { name: 'Сохранить Site Shell' });
+    await name.fill('Сохранённая оболочка');
+    await approve.check();
+    const posts: string[] = [];
+    page.on('request', request => {
+      if (request.url().endsWith('/commands/save-site-shell-v1')) posts.push(request.postData() ?? '');
+    });
+    await page.route('**/commands/save-site-shell-v1', route => route.fulfill({ status: 503, json: {
+      scope: 'C_WEB_PAGE_WORKSPACE_TEST_ONLY', error: 'C_CAPACITY', outcome: 'UNKNOWN_OUTCOME',
+    } }), { times: 1 });
+    await save.click();
+    await expect(page.getByTestId('storage-status')).toContainText('Очередь занята');
+    await expect(name).toHaveValue('Сохранённая оболочка');
+    await expect(page.getByRole('button', { name: 'Проверить receipt' })).toHaveCount(0);
+    await expect(save).toBeEnabled();
+    expect(posts).toHaveLength(1);
+    await save.click();
+    await expect(page.getByTestId('storage-status')).toHaveText('Общая оболочка сохранена');
+    expect(posts).toHaveLength(2);
+    expect(JSON.parse(posts[0]).expectedRevision).toEqual(JSON.parse(posts[1]).expectedRevision);
+
+    await goToStructure(page);
+    await page.getByLabel('Slug').fill('local-draft');
+    await editor(page);
+    await edit(page, 'Черновик Hero');
+    await shellInspector(page);
+    await name.fill('Черновик оболочки');
+    await approve.check();
+
+    const other = await browser.newPage();
+    await enter(other, server);
+    await other.getByRole('button', { name: 'День открытых мастерских', exact: true }).click();
+    await edit(other, 'Сохранено в другой вкладке');
+    await other.getByRole('button', { name: 'Сохранить', exact: true }).click();
+    await expect(other.getByTestId('storage-status')).toHaveText('Сохранено');
+    await save.click();
+    await expect(page.getByTestId('storage-status')).toHaveText('Конфликт ревизий');
+    await expect(name).toHaveValue('Черновик оболочки');
+    await expect(save).toBeDisabled();
+    await page.getByRole('button', { name: 'К Workspace' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Выйти в Мои документы?' });
+    const copy = JSON.parse(await dialog.getByRole('textbox', { name: 'Правки для ручного копирования' }).inputValue());
+    expect(copy.shell.header.siteName).toBe('Черновик оболочки');
+    expect(copy.documents[0].hero.heading).toBe('Черновик Hero');
+    expect(copy.structure.pages[copy.documents[0].documentId].slug).toBe('local-draft');
+    await page.keyboard.press('Escape');
+    await expect(name).toHaveValue('Черновик оболочки');
+    expect(posts).toHaveLength(3);
+    await other.close();
+  } finally { await cleanup(children); }
+});
+
+for (const width of [1440, 768, 390, 320]) {
+  test(`component sections survive Save/Reopen on ${width}px`, async ({ browser, page }, info) => {
+    const children: Instance[] = [];
+    try {
+      await page.setViewportSize({ width, height: 900 });
+      const first = await start(children, ['--test-drop-edit']);
+      await enter(page, first);
+      await create(page);
+      const canvas = page.getByRole('region', { name: 'Canvas WebPage' });
+      const inspector = width <= 800 ? page.getByRole('dialog', { name: 'Inspector' })
+        : page.getByRole('complementary', { name: 'Inspector WebPage' });
+      const layers = page.getByRole('navigation', { name: 'Слои страницы' });
+      const layerTools = page.getByRole('button', { name: 'Слои', exact: true });
+      const closeInspector = async () => { if (width <= 800) await page.keyboard.press('Escape'); };
+      for (const title of ['Описание события', 'Следующие шаги']) {
+        if (width <= 800) await layerTools.click();
+        await page.getByRole('button', { name: 'Добавить секцию «Текст»' }).click();
+        await inspector.getByLabel(/^Заголовок секции/).fill(title);
+        const field = inspector.getByLabel(/^Текст секции/);
+        await field.fill('<invalid>');
+        await inspector.getByRole('button', { name: 'Применить', exact: true }).click();
+        await expect(field).toHaveAttribute('aria-invalid', 'true');
+        await expect(field).toHaveAccessibleDescription('Введите от 1 до 500 символов обычного текста без переносов строк и угловых скобок.');
+        await expect(page.getByRole('button', { name: 'Сохранить', exact: true })).toBeDisabled();
+        await field.fill('Текст · é · 🌅');
+        await inspector.getByRole('button', { name: 'Применить', exact: true }).click();
+        await closeInspector();
+        await expect(canvas.getByRole('button', { name: title, exact: true })).toBeVisible();
+      }
+      // Canvas keyboard selection and stable section order.
+      await canvas.getByRole('button', { name: 'Следующие шаги' }).press('Enter');
+      await inspector.getByRole('button', { name: 'Секция выше' }).press('Enter');
+      await expect(inspector.getByLabel(/^Заголовок секции/)).toBeFocused();
+      await closeInspector();
+      if (width <= 800) await expect(canvas.getByRole('button', { name: 'Следующие шаги' })).toBeFocused();
+      const sections = canvas.locator('[data-section-id]');
+      await expect(sections.locator('h4')).toHaveText(['Следующие шаги', 'Описание события']);
+      await page.getByRole('button', { name: 'Undo', exact: true }).click();
+      await expect(sections.locator('h4')).toHaveText(['Описание события', 'Следующие шаги']);
+      await page.getByRole('button', { name: 'Redo', exact: true }).click();
+      if (width <= 800) await layerTools.click();
+      await layers.getByRole('button', { name: 'Описание события' }).click();
+      await inspector.getByRole('button', { name: 'Удалить секцию' }).click();
+      await expect(inspector.getByRole('button', { name: 'Оставить секцию' })).toBeFocused();
+      await inspector.getByRole('button', { name: 'Оставить секцию' }).click();
+      await inspector.getByRole('button', { name: 'Удалить секцию' }).click();
+      await inspector.getByRole('button', { name: 'Подтвердить удаление' }).click();
+      await closeInspector();
+      await expect(sections).toHaveCount(1);
+      await page.getByRole('button', { name: 'Undo', exact: true }).click();
+      await expect(sections.locator('h4')).toHaveText(['Следующие шаги', 'Описание события']);
+      await canvas.getByRole('button', { name: 'Следующие шаги' }).press('Enter');
+      await expect(inspector.getByLabel(/^Заголовок секции/)).toHaveValue('Следующие шаги');
+      await evidence(page, info, 'section-editor-' + width);
+      await closeInspector();
+
+      await page.getByRole('button', { name: 'Preview', exact: true }).click();
+      const preview = page.getByRole('region', { name: 'Preview WebPage' });
+      for (const device of ['Desktop', 'Tablet', 'Mobile']) {
+        await page.getByRole('button', { name: device, exact: true }).click();
+        await expect(preview.locator('[data-viewport]')).toHaveAttribute('data-viewport', device);
+        await expect(preview.locator('[data-section-id] h4')).toHaveText(['Следующие шаги', 'Описание события']);
+        await expect(preview.locator('[data-section-id] button')).toHaveCount(0);
+      }
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await evidence(page, info, 'section-preview-' + width);
+      await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+      await expect(page.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+      const recovered = page.waitForResponse(response => response.url().endsWith('/status/save-web-page-v2'));
+      await page.getByRole('button', { name: /Проверить receipt/ }).click();
+      const result = (await (await recovered).json()).result;
+      const document = result.receipt.document;
+      expect(document.contract).toBe('0.2');
+      await expect(page.getByTestId('pilot-revision')).toHaveText(document.revisionId);
+      await expect(page.getByTestId('pilot-digest')).toHaveText(document.sha256);
+      await page.close();
+      await first.close();
+
+      const restarted = await start(children, ['--resume', first.info.state]);
+      const reopened = await browser.newPage({ viewport: { width, height: 900 } });
+      await enter(reopened, restarted);
+      const read = reopened.waitForResponse(response => response.url().endsWith('/commands/read-web-page-v1'));
+      await reopened.getByRole('region', { name: 'Мои документы' }).getByRole('button', { name: 'День открытых мастерских' }).click();
+      const readDocument = (await (await read).json()).result.document;
+      expect(pinned(readDocument)).toEqual(pinned(document));
+      await expect(reopened.getByTestId('pilot-revision')).toHaveText(document.revisionId);
+      await expect(reopened.getByTestId('pilot-digest')).toHaveText(document.sha256);
+      await reopened.getByRole('button', { name: 'Preview', exact: true }).click();
+      const restored = reopened.getByRole('region', { name: 'Preview WebPage' });
+      await expect(restored.locator('[data-section-id] h4')).toHaveText(['Следующие шаги', 'Описание события']);
+      await expect(restored.locator('[data-section-id] p')).toHaveText(['Текст · é · 🌅', 'Текст · é · 🌅']);
+      await evidence(reopened, info, 'sections-reopened-' + width);
+      await reopened.close();
+    } finally {
+      await cleanup(children);
+    }
+  });
+}
+
+test('component CAS conflict keeps the local edit visible without retry', async ({ browser, page }) => {
+  const children: Instance[] = [];
+  try {
+    const first = await start(children);
+    await enter(page, first);
+    await create(page);
+    const second = await browser.newPage();
+    await enter(second, first);
+    await second.getByRole('region', { name: 'Мои документы' }).getByRole('button', { name: 'День открытых мастерских' }).click();
+    for (const [tab, title] of [[page, 'Подтверждённая секция'], [second, 'Конфликтующая секция']] as const) {
+      await tab.getByRole('button', { name: 'Добавить секцию «Текст»' }).click();
+      await tab.getByLabel(/^Заголовок секции/).fill(title);
+      await tab.getByRole('button', { name: 'Применить', exact: true }).click();
+      await tab.getByRole('button', { name: 'Сохранить', exact: true }).click();
+    }
+    await expect(page.getByTestId('storage-status')).toHaveText('Сохранено');
+    await expect(second.getByTestId('storage-status')).toContainText('Конфликт ревизий');
+    await expect(second.getByLabel(/^Заголовок секции/)).toHaveValue('Конфликтующая секция');
+    await second.getByLabel(/^Заголовок секции/).fill('Уточнённый черновик');
+    const sectionId = await second.getByRole('region', { name: 'Canvas WebPage' }).locator('[data-section-id]').getAttribute('data-section-id');
+    await second.getByRole('button', { name: 'К Workspace' }).click();
+    const exit = second.getByRole('dialog', { name: 'Выйти в Мои документы?' });
+    const [backup] = JSON.parse(await exit.getByRole('textbox', { name: 'Правки для ручного копирования' }).inputValue());
+    expect(backup.sections[0]).toMatchObject({ id: sectionId, heading: 'Уточнённый черновик' });
+    await second.keyboard.press('Escape');
+    await expect(second.getByLabel(/^Заголовок секции/)).toHaveValue('Уточнённый черновик');
+    await expect(second.getByRole('button', { name: 'Сохранить', exact: true })).toBeDisabled();
+    await second.close();
+  } finally { await cleanup(children); }
+});
+
+test('mixed WebPage versions keep the shell and page A pin while page B recovers a late receipt', async ({ page, browser }, info) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children, ['--test-drop-edit']);
+    await enter(page, server);
+    await create(page);
+    const nav = page.getByRole('navigation', { name: 'Страницы проекта' });
+    const canvas = page.getByRole('region', { name: 'Canvas WebPage' });
+    const inspector = page.getByRole('complementary', { name: 'Inspector WebPage' });
+    const storage = page.getByTestId('storage-status');
+    const legacy = await page.getByTestId('pilot-revision').textContent();
+    const legacyDigest = await page.getByTestId('pilot-digest').textContent();
+    await nav.getByRole('button', { name: 'Добавить страницу' }).click();
+    await expect(nav.getByRole('button', { name: 'Вторая страница события' })).toHaveAttribute('aria-current', 'page');
+    await nav.getByRole('button', { name: 'Структура сайта', exact: true }).click();
+    const pageRow = (title: string) => page.getByRole('list', { name: 'Порядок страниц' }).getByRole('listitem')
+      .filter({ has: page.locator('input[value="' + title + '"]') });
+    await pageRow('День открытых мастерских').getByRole('radio', { name: 'Главная' }).check();
+    await pageRow('Вторая страница события').getByLabel('Slug').fill('program-b');
+    await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+    await expect(storage).toHaveText('Структура сохранена');
+    await page.getByRole('button', { name: 'Вернуться в Editor' }).click();
+    await canvas.getByRole('button', { name: 'Выбрать Header' }).click();
+    await inspector.getByLabel('Название сайта').fill('Общая студия');
+    await inspector.getByLabel('Подтверждаю изменение общих компонентов').check();
+    await inspector.getByRole('button', { name: 'Сохранить Site Shell' }).click();
+    await expect(storage).toHaveText('Общая оболочка сохранена');
+
+    await nav.getByRole('button', { name: 'День открытых мастерских' }).click();
+    await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Hero', exact: true }).click();
+    await inspector.getByLabel(/^Заголовок/).fill('Неприменённый Hero A');
+    await nav.getByRole('button', { name: 'Вторая страница события' }).click();
+    for (const text of ['Первый', 'Второй']) {
+      await page.getByRole('button', { name: 'Добавить секцию «Текст»' }).click();
+      await inspector.getByLabel(/^Заголовок секции/).fill('Одинаковый заголовок');
+      await inspector.getByLabel(/^Текст секции/).fill(text);
+      await inspector.getByRole('button', { name: 'Применить', exact: true }).click();
+    }
+    const sectionIds = () => canvas.locator('[data-section-id]').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-section-id')));
+    const duplicateLayers = page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Одинаковый заголовок' });
+    await expect(duplicateLayers.nth(0)).toHaveAccessibleDescription('Текстовая секция 1 из 2');
+    await expect(canvas.getByRole('button', { name: 'Одинаковый заголовок' }).nth(1)).toHaveAccessibleDescription('Текстовая секция 2 из 2');
+    const [firstId, secondId] = await sectionIds();
+    expect(firstId).not.toBe(secondId);
+    await inspector.getByRole('button', { name: 'Секция выше' }).press('Enter');
+    expect(await sectionIds()).toEqual([secondId, firstId]);
+    await expect(canvas.locator('[data-selected=true][data-section-id]')).toHaveAttribute('data-section-id', secondId!);
+
+    let attempts = 0;
+    page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v2')) attempts++; });
+    await page.route('**/commands/save-web-page-v2', route => route.fulfill({ status: 503, json: {
+      scope: 'C_WEB_PAGE_WORKSPACE_TEST_ONLY', error: 'C_CAPACITY', outcome: 'UNKNOWN_OUTCOME',
+    } }), { times: 1 });
+    const save = page.getByRole('button', { name: 'Сохранить', exact: true });
+    await save.click();
+    await expect(storage).toContainText('Очередь занята');
+    await expect(save).toBeEnabled();
+    expect(attempts).toBe(1);
+
+    await save.click();
+    await expect(storage).toContainText('Исход сохранения неизвестен');
+    await inspector.getByLabel(/^Текст секции/).fill('Более свежий текст B');
+    await expect(save).toBeDisabled();
+    const statusResponse = page.waitForResponse(r => r.url().endsWith('/status/save-web-page-v2') && r.ok());
+    await page.getByRole('button', { name: 'Проверить receipt' }).click();
+    const recovered = (await (await statusResponse).json()).result.receipt;
+    expect(recovered.document.contract).toBe('0.2');
+    await expect(storage).toContainText('предыдущая ревизия подтверждена');
+    await expect(inspector.getByLabel(/^Текст секции/)).toHaveValue('Более свежий текст B');
+    expect(attempts).toBe(2);
+    await inspector.getByRole('button', { name: 'Применить', exact: true }).click();
+    const finalResponse = page.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v2') && r.ok());
+    await save.click();
+    const final = (await (await finalResponse).json()).result.receipt;
+    await expect(storage).toHaveText('Сохранено');
+    await nav.getByRole('button', { name: 'День открытых мастерских' }).click();
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Неприменённый Hero A');
+    await expect(page.getByTestId('pilot-revision')).toHaveText(legacy!);
+    await expect(page.getByTestId('pilot-digest')).toHaveText(legacyDigest!);
+
+    await page.close();
+    await server.close();
+    const resumed = await start(children, ['--resume', server.info.state]);
+    const fresh = await browser.newPage();
+    await enter(fresh, resumed);
+    const read = fresh.waitForResponse(r => r.url().endsWith('/commands/read-site-manifest-v1') && r.ok());
+    await fresh.getByRole('button', { name: 'Открыть структуру сайта' }).click();
+    const reopened = (await (await read).json()).result;
+    expect(reopened.shell.header.siteName).toBe('Общая студия');
+    expect(reopened.projectRevision.id).toBe(final.revision.id);
+    expect(reopened.site.pages.find((entry: { revisionId: string }) => entry.revisionId === legacy)?.sha256).toBe(legacyDigest);
+    expect(reopened.site.pages.find((entry: { slug: string }) => entry.slug === 'program-b')?.revisionId).toBe(final.document.revisionId);
+    await fresh.getByRole('button', { name: 'Preview сайта', exact: true }).click();
+    const site = fresh.getByRole('region', { name: 'Preview сайта' });
+    await expect(site.getByRole('heading', { name: 'День открытых мастерских' }).first()).toBeVisible();
+    await site.getByRole('link', { name: 'Вторая страница события' }).click();
+    await expect(fresh).toHaveURL(/#\/program-b$/);
+    const restoredSections = site.locator('[data-section-id]');
+    await expect(restoredSections.locator('p')).toHaveText(['Более свежий текст B', 'Первый']);
+    expect(await restoredSections.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-section-id')))).toEqual([secondId, firstId]);
+    await expect(site.locator('footer')).toBeVisible();
+    await evidence(fresh, info, 'mixed-page-versions');
+    await fresh.close();
+  } finally { await cleanup(children); }
+});
+
+const navigationRead = '/commands/read-web-page-v1';
+const pageA = 'День открытых мастерских';
+const pageB = 'Вторая страница события';
+const pageC = 'Страница события 3';
+
+async function navigationSite(page: Page, server: Instance, secondProject = false) {
+  await enter(page, server);
+  await create(page);
+  const strip = page.getByRole('navigation', { name: 'Страницы проекта' });
+  const ids: Record<string, string> = {};
+  for (const title of [pageB, pageC]) {
+    const added = page.waitForResponse(r => r.url().endsWith('/commands/add-web-page-document-v1'));
+    await strip.getByRole('button', { name: 'Добавить страницу' }).click();
+    ids[title] = (await (await added).json()).result.receipt.document.documentId;
+    await expect(strip.getByRole('button', { name: title })).toHaveAttribute('aria-current', 'page');
+  }
+  await strip.getByRole('button', { name: 'Структура сайта' }).click();
+  const rows = page.getByRole('list', { name: 'Порядок страниц' });
+  const row = (title: string) => rows.getByRole('listitem').filter({ has: page.locator('input[value="' + title + '"]') });
+  await row(pageA).getByRole('radio', { name: 'Главная' }).check();
+  await row(pageB).getByLabel('Slug').fill('beta');
+  await row(pageC).getByLabel('Slug').fill('gamma');
+  await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+  await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+  await page.getByRole('button', { name: 'К Workspace' }).click();
+  const docs = page.getByRole('region', { name: 'Мои документы' });
+  if (secondProject) {
+    const created = page.waitForResponse(r => r.url().endsWith('/commands/create-web-page-project-v1'));
+    await page.getByRole('button', { name: 'Создать проект сайта' }).click();
+    const receipt = (await (await created).json()).result.receipt;
+    ids.other = receipt.document.documentId;
+    ids.otherProject = receipt.revision.projectId;
+    const mine = docs.getByRole('region', { name: /^Проект сайта/ }).filter({ hasNot: page.getByRole('button', { name: pageB, exact: true }) });
+    await mine.getByRole('button', { name: pageA, exact: true }).click();
+    await edit(page, 'Другой проект');
+    await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+    await expect(page.getByTestId('storage-status')).toHaveText('Сохранено');
+    await page.getByRole('button', { name: 'К Workspace' }).click();
+  }
+  await docs.getByRole('button', { name: pageA, exact: true }).click();
+  await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+  return { ids, strip, docs };
+}
+
+async function openSitePreview(page: Page) {
+  await page.getByRole('navigation', { name: 'Страницы проекта' }).getByRole('button', { name: 'Структура сайта' }).click();
+  await page.getByRole('button', { name: 'Preview сайта', exact: true }).click();
+  const preview = page.getByRole('region', { name: 'Preview сайта' });
+  await expect(preview.locator('article').getByRole('heading', { name: pageA, exact: true })).toBeVisible();
+  return preview;
+}
+
+async function holdNavigationRead(page: Page, documentId: string, failure = false) {
+  let release = () => {}, started = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const dispatched = new Promise<void>(resolve => { started = resolve; });
+  const matches = (request: { url(): string; postDataJSON(): { documentId?: string } }) =>
+    request.url().endsWith(navigationRead) && request.postDataJSON().documentId === documentId;
+  const pattern = '**' + navigationRead;
+  let intercepted = false;
+  await page.route(pattern, async route => {
+    if (intercepted || !matches(route.request())) { await route.fallback(); return; }
+    intercepted = true;
+    started();
+    await gate;
+    if (failure) await route.fulfill({ status: 503, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY', outcome: 'NOT_ADMITTED' } });
+    else await route.continue();
+  });
+  return { dispatched, release, matches, async finish() {
+    const response = page.waitForResponse(r => matches(r.request()));
+    release();
+    const completed = await response;
+    await completed.finished();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    return completed.status();
+  } };
+}
+
+for (const failure of [false, true]) {
+  test('navigation race: late B ' + (failure ? 'failure' : 'success') + ' leaves Preview C selected', async ({ page }, info) => {
+    const children: Instance[] = [];
+    try {
+      const server = await start(children);
+      const { ids, strip } = await navigationSite(page, server);
+      await edit(page, 'Применённый заголовок A');
+      await page.getByLabel(/^Основной текст/).fill('Неприменённый текст A · 😀');
+      const preview = await openSitePreview(page);
+      await preview.getByRole('link', { name: pageB, exact: true }).click();
+      await expect(preview.locator('article').getByRole('heading', { name: pageB, exact: true })).toBeVisible();
+      const editPreview = preview.getByRole('button', { name: 'Редактировать эту страницу' });
+      const late = await holdNavigationRead(page, ids[pageB], failure);
+      let writes = 0;
+      page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v1')) writes++; });
+      try {
+        await editPreview.press('Enter');
+        await late.dispatched;
+        await preview.getByRole('link', { name: pageC, exact: true }).click();
+        await expect(preview.locator('article').getByRole('heading', { name: pageC, exact: true })).toBeVisible();
+        expect(await late.finish()).toBe(failure ? 503 : 200);
+        await evidence(page, info, failure ? 'late-B-failure' : 'late-B-success');
+        await expect(preview.locator('article').getByRole('heading', { name: pageC, exact: true })).toBeVisible();
+        await expect(page.getByTestId('storage-status')).toHaveCount(0);
+        expect(writes).toBe(0);
+        await editPreview.press('Enter');
+        await expect(strip.getByRole('button', { name: pageC, exact: true })).toHaveAttribute('aria-current', 'page');
+        await edit(page, 'Сохраняется только страница C');
+        const response = page.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+        await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+        const committed = (await (await response).json()).result.receipt;
+        expect(committed.document.documentId).toBe(ids[pageC]);
+        expect(writes).toBe(1);
+        await strip.getByRole('button', { name: pageA, exact: true }).click();
+        await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Hero', exact: true }).press('Enter');
+        await expect(page.getByLabel(/^Заголовок/)).toHaveValue('Применённый заголовок A');
+        await expect(page.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст A · 😀');
+      } finally { late.release(); }
+    } finally { await cleanup(children); }
+  });
+}
+
+test('navigation race: A → B → C accepts responses in reverse order', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids, strip } = await navigationSite(page, server);
+    const slowB = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await slowB.dispatched;
+      const slowC = await holdNavigationRead(page, ids[pageC]);
+      try {
+        await strip.getByRole('button', { name: pageC, exact: true }).click();
+        await slowC.dispatched;
+        expect(await slowC.finish()).toBe(200);
+        await expect(strip.getByRole('button', { name: pageC, exact: true })).toHaveAttribute('aria-current', 'page');
+        const savedStatus = await page.getByTestId('storage-status').textContent();
+        expect(await slowB.finish()).toBe(200);
+        await expect(strip.getByRole('button', { name: pageC, exact: true })).toHaveAttribute('aria-current', 'page');
+        await expect(page.getByTestId('storage-status')).toHaveText(savedStatus!);
+      } finally { slowC.release(); }
+    } finally { slowB.release(); }
+  } finally { await cleanup(children); }
+});
+
+test('navigation race: leaving for another project discards a pending page response', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids, docs, strip } = await navigationSite(page, server, true);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await page.getByRole('button', { name: 'К Workspace', exact: true }).click();
+      await docs.getByRole('button', { name: 'Другой проект', exact: true }).click();
+      await expect(page.getByRole('heading', { level: 1, name: 'Другой проект' })).toBeVisible();
+      expect(await late.finish()).toBe(200);
+      await expect(page.getByRole('heading', { level: 1, name: 'Другой проект' })).toBeVisible();
+      await expect(strip.getByRole('button', { name: pageB, exact: true })).toHaveCount(0);
+      await page.getByText('Подтверждённая ревизия', { exact: true }).click();
+      const ref = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(ref.documentId).toBe(ids.other);
+      expect(ref.revision.projectId).toBe(ids.otherProject);
+    } finally { late.release(); }
+  } finally { await cleanup(children); }
+});
+
+test('navigation race: a current expired session requires reauthorization before opening the page', async ({ page }) => {
+  const pilot = await expiredPilot();
+  try {
+    const { ids, strip } = await navigationSite(page, pilot.instance);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await pilot.expire();
+      expect(await late.finish()).toBe(401);
+      await expect(page.getByTestId('storage-status')).toContainText('Сессия недействительна');
+      await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await expect(strip.getByRole('button', { name: pageB, exact: true })).toHaveAttribute('aria-current', 'page');
+    } finally { late.release(); }
+  } finally { await pilot.close(); }
+});
+
+
+test('navigation race: changing the editor mode keeps the current document when B replies', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids, strip } = await navigationSite(page, server);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await page.getByRole('button', { name: 'Preview', exact: true }).click();
+      await expect(page.getByRole('region', { name: 'Preview WebPage' })).toBeVisible();
+      expect(await late.finish()).toBe(200);
+      await expect(page.getByRole('region', { name: 'Preview WebPage' })).toBeVisible();
+      await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+    } finally { late.release(); }
+  } finally { await cleanup(children); }
+});
+
+test('navigation race: an obsolete session failure cannot replace the result of reauthorization', async ({ page }) => {
+  const pilot = await expiredPilot();
+  try {
+    const { ids, strip } = await navigationSite(page, pilot.instance);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await pilot.expire();
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      expect(await late.finish()).toBe(401);
+      await expect(page.getByTestId('storage-status')).toHaveText('Открыта подтверждённая ревизия');
+      await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await expect(strip.getByRole('button', { name: pageB, exact: true })).toHaveAttribute('aria-current', 'page');
+    } finally { late.release(); }
+  } finally { await pilot.close(); }
+});
+
+const recoveryCreate = 'create-web-page-project-v1';
+const recoveryAddPage = 'add-web-page-document-v1';
+
+async function loseCommittedReceipt(page: Page, operation: string, action: Locator) {
+  const commands: Array<string | null> = [], checks: Array<string | null> = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/commands/' + operation)) commands.push(request.postData());
+    if (request.url().endsWith('/status/' + operation)) checks.push(request.postData());
+  });
+  let commitTime = 0, revision = '', documentId = '';
+  await page.route('**/commands/' + operation, async route => {
+    const response = await route.fetch({ maxRetries: 0 });
+    expect(response.status()).toBe(200);
+    const { result } = await response.json();
+    expect(result.kind).toBe('committed');
+    revision = result.receipt.revision.id;
+    documentId = result.receipt.document.documentId;
+    commitTime = performance.now();
+    await route.abort('failed');
+  }, { times: 1 });
+  await action.click();
+  await expect(page.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+  expect(revision).not.toBe('');
+  expect(documentId).not.toBe('');
+
+  return {
+    commands, checks, revision, documentId,
+    async check(expectedStatus: 401 | 410) {
+      const response = page.waitForResponse(r => r.url().endsWith('/status/' + operation));
+      await page.getByRole('button', { name: 'Проверить receipt' }).click();
+      const reply = await response;
+      expect(reply.status()).toBe(expectedStatus);
+      if (expectedStatus === 410) {
+        const { result } = await reply.json();
+        expect(result.kind).toBe('receipt-expired');
+        expect(result.receipt).toBeUndefined();
+      }
+    },
+    async waitForDeadline() {
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, 65_100 - (performance.now() - commitTime))));
+      const elapsed = performance.now() - commitTime;
+      expect(elapsed).toBeGreaterThanOrEqual(65_000);
+      return elapsed;
+    },
+  };
+}
+
+for (const authFirst of [false, true]) {
+  test(`recovery lifecycle keeps both Inspector versions via ${authFirst ? '401 then 410' : '410 then 401'}`, async ({ page }, info) => {
+    test.setTimeout(115_000);
+    const pilot = await expiredPilot();
+    try {
+      await enter(page, pilot.instance);
+      await create(page);
+      const pages = page.getByRole('navigation', { name: 'Страницы проекта' });
+      const add = pages.getByRole('button', { name: 'Добавить страницу' });
+      const a = 'День открытых мастерских', b = 'Вторая страница события';
+      const workspace = page.getByRole('button', { name: 'К Workspace', exact: true });
+      const documents = page.getByRole('region', { name: 'Мои документы' });
+      const recover = page.getByRole('button', { name: 'К моим документам', exact: true });
+      await add.click();
+      await expect(pages.getByRole('button', { name: b, exact: true })).toHaveAttribute('aria-current', 'page');
+      await workspace.click();
+      await documents.getByRole('button', { name: a, exact: true }).click();
+      await expect(pages.getByRole('button', { name: a, exact: true })).toHaveAttribute('aria-current', 'page');
+      const applied = 'Применённый текст · 😀', draft = 'Неприменённый текст · 🧭';
+      await edit(page, 'Применённый заголовок', applied);
+      await page.getByLabel(/^Основной текст/).fill(draft);
+
+      const lost = await loseCommittedReceipt(page, recoveryAddPage, add);
+      const elapsed = await lost.waitForDeadline();
+      if (!authFirst) {
+        await lost.check(410);
+        await expect(recover).toBeEnabled();
+      }
+      await pilot.expire();
+      if (authFirst) {
+        await lost.check(401);
+      } else {
+        const denied = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1'));
+        await pages.getByRole('button', { name: b, exact: true }).click();
+        expect((await denied).status()).toBe(401);
+      }
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      if (authFirst) await lost.check(410);
+
+      await expect(page.getByLabel(/^Основной текст/)).toHaveValue(draft);
+      const recoveryAvailable = (await recover.count()) === 1 && await recover.isEnabled();
+      expect.soft(recoveryAvailable, 'Receipt recovery must survive replacement of the session').toBe(true);
+      expect.soft(await add.isDisabled(), 'Adding a page must remain blocked').toBe(true);
+      let copy: Awaited<ReturnType<Page['getByLabel']>>;
+      if (recoveryAvailable) {
+        await recover.click();
+        const recovery = page.getByRole('region', { name: 'Правки после истечения receipt' });
+        await recovery.locator('summary').click();
+        copy = recovery.getByLabel('Правки для ручного копирования');
+      } else {
+        // Capture the former Workspace fallback for the before run.
+        await workspace.click();
+        copy = page.getByLabel('Правки для ручного копирования');
+      }
+      const [entry] = JSON.parse(await copy.inputValue());
+      writeFileSync(info.outputPath('receipt-order.json'), JSON.stringify({
+        elapsed, authFirst, recoveryAvailable, commands: lost.commands.length, checks: lost.checks.length,
+        applied: entry.applied?.hero?.body?.text, draft: entry.draft?.hero?.body ?? entry.hero?.body,
+      }, null, 2));
+      expect.soft(entry.applied?.hero?.body?.text).toBe(applied);
+      expect(entry.draft?.hero?.body ?? entry.hero.body).toBe(draft);
+      if (recoveryAvailable) {
+        const added = documents.getByRole('button', { name: 'Страница события 3', exact: true });
+        await expect(added).toHaveCount(1);
+        const read = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1') && r.status() === 200);
+        await added.click();
+        expect((await read).request().postDataJSON()).toMatchObject({ documentId: lost.documentId, revision: { id: lost.revision } });
+        await expect(page.getByRole('region', { name: 'Правки после истечения receipt' })).toBeVisible();
+      }
+      expect(lost.commands).toHaveLength(1);
+      expect(lost.checks).toEqual(authFirst ? [lost.commands[0], lost.commands[0]] : [lost.commands[0]]);
+    } finally { await pilot.close(); }
+  });
+}
+
+for (const authFirst of [false, true]) {
+  test(`operation recovery identity blocks Create via ${authFirst ? '401 then 410' : '410 then 401'}`, async ({ page }, info) => {
+    test.setTimeout(120_000);
+    const pilot = await expiredPilot();
+    try {
+      await enter(page, pilot.instance);
+      await create(page);
+      const original = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      const existing = 'Другой проект';
+      await edit(page, existing);
+      await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+      await expect(page.getByTestId('storage-status')).toHaveText('Сохранено');
+      const workspace = page.getByRole('button', { name: 'К Workspace', exact: true });
+      await workspace.click();
+      const documents = page.getByRole('region', { name: 'Мои документы' });
+      const other = documents.getByRole('button', { name: existing, exact: true });
+      const created = documents.getByRole('button', { name: 'День открытых мастерских', exact: true });
+      const createButton = page.getByRole('button', { name: 'Создать проект сайта', exact: true });
+      await expect(other).toBeVisible();
+      const lost = await loseCommittedReceipt(page, recoveryCreate, createButton);
+      const elapsed = await lost.waitForDeadline();
+      if (!authFirst) await lost.check(410);
+      await pilot.expire();
+      if (authFirst) {
+        await lost.check(401);
+      } else {
+        const denied = page.waitForResponse(r => r.url().endsWith('/commands/read-web-page-v1'));
+        await other.click();
+        expect((await denied).status()).toBe(401);
+      }
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия Workspace обновлена.')).toBeVisible();
+      if (authFirst) await lost.check(410);
+      await expect(createButton).toBeDisabled();
+
+      if (authFirst) {
+        await page.getByText('Открыть историческую ревизию', { exact: true }).click();
+        await page.getByLabel('Ссылка на ревизию').fill(JSON.stringify(original));
+        await page.getByRole('button', { name: 'Открыть ревизию', exact: true }).click();
+      } else await other.click();
+      await expect(page.getByTestId('pilot-revision')).not.toBeEmpty();
+      const opened = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(opened.documentId).toBe(original.documentId);
+      expect(opened.revision.id === original.revision.id).toBe(authFirst);
+      await workspace.click();
+      const blocked = await createButton.isDisabled();
+      if (!blocked) {
+        // An explicit retry on the baseline demonstrates duplication.
+        await createButton.click();
+        await expect(created).toHaveCount(2);
+      }
+      writeFileSync(info.outputPath('operation-identity.json'), JSON.stringify({
+        elapsed, authFirst, blocked, writes: lost.commands.length, createdProjects: await created.count(),
+      }, null, 2));
+      expect(blocked, 'Opening another project or a historical revision must not resolve recovery').toBe(true);
+
+      await expect(created).toHaveCount(1);
+      await created.click();
+      await expect(page.getByTestId('pilot-revision')).not.toBeEmpty();
+      const current = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(current).toMatchObject({ documentId: lost.documentId, revision: { id: lost.revision } });
+      await workspace.click();
+      await expect(createButton).toBeDisabled();
+
+      const reconcile = page.getByRole('button', { name: 'Сверить исходную операцию', exact: true });
+      const path = '/recovery/' + recoveryCreate;
+      await page.route('**' + path, route => route.fulfill({ status: 503 }), { times: 1 });
+      await reconcile.click();
+      await expect(page.getByText('Не удалось подтвердить исходную операцию. Повторите сверку.')).toBeVisible();
+      await expect(createButton).toBeDisabled();
+      const response = page.waitForResponse(r => r.url().endsWith(path));
+      await reconcile.click();
+      const proof = await response;
+      expect(proof.status()).toBe(200);
+      expect(proof.request().postData()).toBe(lost.commands[0]);
+      const proofResult = (await proof.json()).result;
+      expect(proofResult).toMatchObject({ kind: 'operation-recovered', receipt: {
+        document: { documentId: lost.documentId }, revision: { id: lost.revision, projectId: current.revision.projectId },
+      } });
+      await expect(page.getByText(/Исходная операция подтверждена/)).toBeVisible();
+      await page.setViewportSize({ width: 320, height: 800 });
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+      await expect(created).toHaveCount(1);
+      await expect(createButton).toBeEnabled();
+      expect(lost.commands).toHaveLength(1);
+      expect(lost.checks).toEqual(authFirst ? [lost.commands[0], lost.commands[0]] : [lost.commands[0]]);
+      writeFileSync(info.outputPath('operation-identity.json'), JSON.stringify({
+        elapsed, authFirst, blocked, temporaryStatus: 503, writes: lost.commands.length, createdProjects: await created.count(),
+        proof: { operationId: proofResult.operationId, projectId: current.revision.projectId, documentId: lost.documentId, revision: lost.revision },
+      }, null, 2));
+    } finally { await pilot.close(); }
+  });
 }

@@ -5,12 +5,13 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { startCTestHttp, type CWebAsset } from '../../server/projects/c-test-http';
 import { createBrowserAccess } from './browser-access';
+import { createDevPasswordGate, devPasswordPath } from './dev-password';
 import { CTestSessions } from '../../server/projects/c-test-sessions';
 import { adoptBTestVolume, createBTestVolume } from '../../server/projects/b-test-volume';
 
 const tmp = realpathSync(tmpdir());
 const { values, tokens } = parseArgs({
-  options: { resume: { type: 'string' }, port: { type: 'string' }, 'test-drop-edit': { type: 'boolean' } },
+  options: { 'dev-password': { type: 'boolean' }, resume: { type: 'string' }, port: { type: 'string' }, 'test-drop-edit': { type: 'boolean' }, 'test-drop-site': { type: 'boolean' }, 'test-drop-shell': { type: 'boolean' } },
   tokens: true,
 });
 const namesSeen = new Set<string>();
@@ -23,7 +24,7 @@ const drop = values['test-drop-edit'] === true;
 const port = values.port === undefined ? undefined : Number(values.port);
 if ((path !== undefined && !path)
   || (values.port !== undefined && (!/^[0-9]{4,5}$/.test(values.port) || !port || port < 1024 || port > 65535))) {
-  throw Error('Usage: start.ts [--resume PATH] [--port PORT] [--test-drop-edit]');
+  throw Error('Usage: start.ts [--dev-password] [--resume PATH] [--port PORT] [--test-drop-edit] [--test-drop-site] [--test-drop-shell]');
 }
 
 function loadVolumes(file: string): { main: string; ledger: string } {
@@ -70,7 +71,10 @@ const volumes = path ? loadVolumes(path)
 if (!path) writeFileSync(state, JSON.stringify(volumes), { mode: 0o600, flag: 'wx' });
 
 const sessions = new CTestSessions();
-const browserAccess = createBrowserAccess(sessions);
+const access = createBrowserAccess(sessions);
+const browserAccess = values['dev-password'] ? { ...access, devPassword: {
+  verify: createDevPasswordGate(devPasswordPath()), grantOwner: access.grantOwner,
+} } : access;
 const credentials = join(directory, 'studio-access.json');
 let issue = 0;
 function issueCredentials() {
@@ -81,7 +85,7 @@ function issueCredentials() {
   renameSync(next, credentials);
 }
 issueCredentials();
-const harness = await startCTestHttp({ ...volumes, sessions, webPageProfile: { assets, dropEditResponseOnce: drop, port, workspace: true, browserAccess } });
+const harness = await startCTestHttp({ ...volumes, sessions, webPageProfile: { assets, dropEditResponseOnce: drop, dropSiteResponseOnce: values['test-drop-site'] === true, dropShellResponseOnce: values['test-drop-shell'] === true, port, workspace: true, site: true, components: true, browserAccess } });
 console.log(JSON.stringify({ url: harness.url, credentials, state, pid: process.pid }));
 process.on('SIGUSR2', () => {
   try { issueCredentials(); } catch { console.error('Could not issue a new synthetic session. Restart with --resume.'); }

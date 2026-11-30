@@ -11,7 +11,7 @@ import type { BSqliteContention } from './b-test-repository';
 import type { BWebPageProfile } from './b-test-web-page';
 import type { CWebOperation } from './c-test-web-page-policy';
 
-export interface CJob {readonly main:string;readonly ledger:string;readonly account:string;readonly expires:number;readonly state:SharedArrayBuffer;readonly operation:RepositoryOperation|CWebOperation;readonly webPageProfile?:BWebPageProfile;readonly mode:'command'|'reconcile'|'read';readonly bytes:Uint8Array;readonly project:string|null;readonly target:string;readonly diagnostic?:true;readonly fault:'none'|'spin'|'revoke-after-commit'|'before-web-commit';}
+export interface CJob {readonly main:string;readonly ledger:string;readonly account:string;readonly expires:number;readonly state:SharedArrayBuffer;readonly operation:RepositoryOperation|CWebOperation;readonly webPageProfile?:BWebPageProfile;readonly mode:'command'|'reconcile'|'recover'|'read';readonly bytes:Uint8Array;readonly project:string|null;readonly target:string;readonly diagnostic?:true;readonly fault:'none'|'spin'|'revoke-after-commit'|'before-web-commit';}
 const transactionStages = ['not-observed', 'intent-prepared', 'before-begin', 'in-transaction', 'main-committed', 'ledger-finalized'] as const;
 export interface CStorageDiagnostic {
  readonly stage: typeof transactionStages[number];

@@ -1,13 +1,16 @@
 import {createHash} from 'node:crypto';
 import {createServer,type IncomingMessage,type ServerResponse} from 'node:http';
+import {finished} from 'node:stream/promises';
 import {C_TEST_PROFILE as P,CFailure,cFail,cRecord,isCOperation,isCWrite,type CJob,type CStorageDiagnostic} from './c-test-policy';
 import {CTestSessions} from './c-test-sessions';import {readCQuery,CTestPages,type CQuery} from './c-test-query';import {runCTestWorker} from './c-test-worker-client';
 import {createBTestVolume,adoptBTestVolume} from './b-test-volume';import {BTestLedger} from './b-test-ledger';import {BTestRepository} from './b-test-repository';
 import {createTestPrincipalBoundary} from './verified-principal';import {inspectTestFoundationPolicy,FOUNDATION_TEST_PROFILE} from './server-foundation-policy';import {PROJECT_INGEST_TEST_PROFILE} from './ingest-profile';
-import { LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE, WEB_PAGE_DOCUMENT_LIMIT } from '../../src/projects/web-page-repository.dto';
+import { SHELL_WRITE } from '../../src/projects/site-shell.dto';
+import { SITE_WRITE } from '../../src/projects/site-manifest.dto';
+import { ADD_WEB_PAGE_DOCUMENT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, isWebPageSave, WEB_PAGE_DOCUMENT_LIMIT } from '../../src/projects/web-page-repository.dto';
 import {
  WEB_PAGE_HTTP_SCOPE, WEB_PAGE_WORKSPACE_HTTP_PATH, WEB_PAGE_WORKSPACE_HTTP_SCOPE, WEB_PAGE_WORKSPACE_OUTPUT_BYTES,
- isCWebOperation, isCWebWrite, webDecoder,
+ isCWebOperation, isCWebWrite, webDecoder, webRepositoryOperation,
 } from './c-test-web-page-policy';
 
 export interface CWebAsset {
@@ -35,7 +38,9 @@ export interface CRequestDiagnostic {
 export interface CTestOptions {readonly main?:string;readonly ledger?:string;readonly sessions?:CTestSessions;readonly diagnostics?:{
   readonly onQueued?:()=>void;
   readonly record:(entry:CRequestDiagnostic)=>void;
- };readonly beforeDispatch?:()=>Promise<void>;readonly beforeDelivery?:()=>Promise<void>;readonly fault?:()=>CJob['fault'];readonly dropCommittedOnce?:boolean;readonly webPageProfile?:{readonly assets?:ReadonlyMap<string,CWebAsset>;readonly dropEditResponseOnce?:boolean;readonly port?:number;readonly workspace?:true;readonly browserAccess?:{readonly claim:(code:string)=>string|null;readonly resolve:(handle:string)=>string|null};};}
+ };readonly beforeDispatch?:()=>Promise<void>;readonly beforeDelivery?:()=>Promise<void>;readonly fault?:()=>CJob['fault'];readonly dropCommittedOnce?:boolean;readonly webPageProfile?:{readonly assets?:ReadonlyMap<string,CWebAsset>;readonly dropEditResponseOnce?:boolean;readonly dropSiteResponseOnce?:boolean;readonly dropShellResponseOnce?:boolean;readonly port?:number;readonly workspace?:true;readonly site?:true;readonly components?:true;readonly browserAccess?:{readonly claim:(code:string)=>string|null;readonly resolve:(handle:string)=>string|null;readonly revoke?:(handle:string)=>void;
+  readonly devPassword?:{readonly verify:(password:Uint8Array)=>Promise<'ok'|'denied'|'limited'|'unconfigured'>;readonly grantOwner:()=>string|null};
+ };};}
 /** No real auth, API routes or DATA_DIR: explicit disposable TEST bootstrap and loopback only. */
 export async function startCTestHttp(options:CTestOptions={}) {
  const web=options.webPageProfile;
@@ -43,7 +48,9 @@ export async function startCTestHttp(options:CTestOptions={}) {
  if(port!==0&&(!Number.isInteger(port)||port<1024||port>65535))throw Error('C_LOOPBACK_PORT');
  const workspace=web?.workspace===true;
  const browserAccess=workspace?web?.browserAccess:undefined;
- const profile=workspace?'workspace-v1':web?true:undefined;
+ const site=workspace&&web?.site===true;
+ const components=site&&web?.components===true;
+ const profile=components?'site-components-v1':site?'site-v1':workspace?'workspace-v1':web?true:undefined;
  const scope=workspace?WEB_PAGE_WORKSPACE_HTTP_SCOPE:web?WEB_PAGE_HTTP_SCOPE:'C_TEST_ONLY';
  const main=options.main?adoptBTestVolume(options.main):createBTestVolume('main'),volume=options.ledger?adoptBTestVolume(options.ledger):createBTestVolume('ledger'),ledger=new BTestLedger(volume),sessions=options.sessions??new CTestSessions();
  let repository:BTestRepository;const policy=inspectTestFoundationPolicy(FOUNDATION_TEST_PROFILE);if(policy.kind!=='test-policy-ready')throw Error('C_POLICY');
@@ -92,7 +99,44 @@ export async function startCTestHttp(options:CTestOptions={}) {
    const seen=new Set<string>();for(let i=0;i<req.rawHeaders.length;i+=2){const name=req.rawHeaders[i].toLowerCase();if(seen.has(name))cFail(400,'C_HEADER');seen.add(name);}
    if(req.headers.host!==origin.slice(7)||req.headers.forwarded||Object.keys(req.headers).some(k=>k.startsWith('x-forwarded-'))||req.headers.origin&&req.headers.origin!==origin)cFail(403,'C_ORIGIN');
    const target=req.url??'';let query:CQuery|null=null,mode:CJob['mode']='command',operation:CJob['operation'];
-   if(browserAccess&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/session/claim'){
+   const sessionRoute=WEB_PAGE_WORKSPACE_HTTP_PATH+'/session/';
+   if(browserAccess&&target===sessionRoute+'dev-password'){
+    if(req.method==='GET'){
+     if(req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')cFail(400,'C_GET_BODY');
+     send(res,200,JSON.stringify({scope,available:Boolean(browserAccess.devPassword)}));return;
+    }
+    if(req.method!=='POST'||!browserAccess.devPassword)cFail(405,'C_METHOD');
+    if(req.headers.origin!==origin)cFail(403,'C_ORIGIN');
+    if(req.headers['content-type']!=='text/plain'||req.headers['content-encoding']||req.headers['transfer-encoding'])cFail(415,'C_MEDIA');
+    const length=req.headers['content-length'];
+    if(!length||!/^[1-9][0-9]{0,2}$/.test(length)||Number(length)>256)cFail(400,'C_PASSWORD_LENGTH');
+    leave=await acquire(signal);
+    const password=await readBody(req,controller,256);
+    try {
+     if(password.length!==Number(length))cFail(400,'C_PASSWORD_LENGTH');
+     const result=await browserAccess.devPassword.verify(password);
+     if(signal.aborted||closed)cFail(503,'C_CANCELLED');
+     if(result==='unconfigured')cFail(503,'C_PASSWORD_SETUP');
+     if(result==='limited')cFail(429,'C_PASSWORD_LIMIT');
+     if(result!=='ok')cFail(401,'C_SESSION');
+     const handle=browserAccess.devPassword.grantOwner();
+     if(!handle)cFail(503,'C_SESSION_CAPACITY');
+     const token=browserAccess.resolve(handle),lease=token&&sessions.get(token);
+     if(!lease)cFail(401,'C_SESSION');
+     const accountTag=createHash('sha256').update(scope+'\0'+lease.account).digest('hex');
+     send(res,200,JSON.stringify({scope,handle,accountTag}));return;
+    }finally{password.fill(0);}
+   }
+   if(browserAccess?.revoke&&target===sessionRoute+'logout'){
+    if(req.method!=='POST')cFail(405,'C_METHOD');
+    if(req.headers.origin!==origin)cFail(403,'C_ORIGIN');
+    if(req.headers['content-encoding']||req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')cFail(400,'C_LOGOUT_BODY');
+    const bearer=req.headers.authorization;
+    if(typeof bearer!=='string'||!/^Bearer zb_[0-9a-f]{32}$/.test(bearer))cFail(401,'C_SESSION');
+    browserAccess.revoke(bearer.slice(7));
+    send(res,200,JSON.stringify({scope,revoked:true}));return;
+   }
+   if(browserAccess&&target===sessionRoute+'claim'){
     if(req.method!=='POST')cFail(405,'C_METHOD');
     if(req.headers.origin!==origin)cFail(403,'C_ORIGIN');
     if(req.headers['content-type']!=='text/plain'||req.headers['content-encoding']||req.headers['transfer-encoding'])cFail(415,'C_MEDIA');
@@ -112,7 +156,10 @@ export async function startCTestHttp(options:CTestOptions={}) {
    const asset=web&&req.method==='GET'?web.assets?.get(target):undefined;
    if(asset){
     if(req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')cFail(400,'C_GET_BODY');
-    res.writeHead(200,{'Content-Type':asset.mediaType,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
+    // Let the bodyless request complete before cleanup can close the shared socket.
+    req.resume();
+    await finished(req,{cleanup:true,signal});
+    res.writeHead(200,{'Content-Type':asset.mediaType,'Content-Length':String(asset.body.length),'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
      'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
       +(browserAccess?"font-src 'self'; ":"")+"connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
      'Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Cross-Origin-Resource-Policy':'same-origin','Connection':'close'});
@@ -122,15 +169,15 @@ export async function startCTestHttp(options:CTestOptions={}) {
    else if(req.method==='POST'){
     const match=web
      ? (workspace
-       ? /^\/c-test\/web-page\/v2\/(commands|status)\/([a-z0-9-]+)$/.exec(target)
+       ? /^\/c-test\/web-page\/v2\/(commands|status|recovery)\/([a-z0-9-]+)$/.exec(target)
        : /^\/c-test\/web-page\/v1\/(commands|status)\/([a-z0-9-]+)$/.exec(target))
      : /^\/c-test\/v1\/(commands|status)\/([a-z-]+)$/.exec(target);
     if(!match)cFail(400,'C_TARGET');
     let decoder:string=PROJECT_INGEST_TEST_PROFILE.id;
-    mode=match[1]==='status'?'reconcile':'command';
+    mode=match[1]==='recovery'?'recover':match[1]==='status'?'reconcile':'command';
     if(web){
-     if(!isCWebOperation(match[2],workspace))cFail(400,'C_TARGET');
-     operation=match[2];if(mode==='reconcile'&&!isCWebWrite(operation))cFail(400,'C_OPERATION');
+     if(!isCWebOperation(match[2],workspace,site,components))cFail(400,'C_TARGET');
+     operation=match[2];if(mode!=='command'&&!isCWebWrite(operation))cFail(400,'C_OPERATION');
      browserWrite=Boolean(browserAccess)&&mode==='command'&&isCWebWrite(operation);
      decoder=webDecoder(operation)??decoder;
     }else{
@@ -174,8 +221,9 @@ export async function startCTestHttp(options:CTestOptions={}) {
    }
    if(result.kind==='denied')cFail(403,'C_ACCESS');
    // A grant and current session key remain local; a B result itself is not delivery authority.
-   const delivery=boundary.authorize(captured.principal,operation,reply.refs,'dispatch');if(delivery.kind!=='test-authorized')cFail(401,'C_SESSION');
-   const receipt=web&&result.kind==='committed'&&cRecord(result.receipt)?result.receipt:null;
+   const authority=operation===ADD_WEB_PAGE_DOCUMENT?webRepositoryOperation(operation):operation;
+   const delivery=boundary.authorize(captured.principal,authority,reply.refs,'dispatch');if(delivery.kind!=='test-authorized')cFail(401,'C_SESSION');
+   const receipt=web&&(result.kind==='committed'||result.kind==='operation-recovered')&&cRecord(result.receipt)?result.receipt:null;
    const resourceDeliveries: (typeof delivery.delivery)[]=[];
    function bindRevision(revision: unknown, projectId: unknown) {
     if(typeof projectId!=='string'||!cRecord(revision)||revision.projectId!==projectId||typeof revision.id!=='string')cFail(503,'C_INTERNAL');
@@ -203,8 +251,10 @@ export async function startCTestHttp(options:CTestOptions={}) {
    const body=query?pages.page(delivery.accountId,query,reply.body,JSON.stringify(ledger.meta())):reply.body;
    const output='{"scope":'+JSON.stringify(scope)+',"result":'+body+'}';if(Buffer.byteLength(output)>(operation===LIST_WEB_PAGE_DOCUMENTS?WEB_PAGE_WORKSPACE_OUTPUT_BYTES:P.outputBytes))cFail(503,'C_OUTPUT');
    if(!canDeliver())cFail(401,'C_SESSION');if(signal.aborted)cFail(504,'C_TIMEOUT');
-   const edit=operation===SAVE_WEB_PAGE&&mode==='command'&&receipt?.replayed===false&&reply.webPageEdit===true;
-   if(result.kind==='committed'&&(options.dropCommittedOnce||web?.dropEditResponseOnce&&edit)&&!dropped){dropped=true;errorCode='C_REPLY_DROPPED';res.destroy();return;}
+   const edit=isWebPageSave(operation)&&mode==='command'&&receipt?.replayed===false&&reply.webPageEdit===true;
+   const siteEdit=operation===SITE_WRITE&&mode==='command'&&receipt?.replayed===false;
+   const shellEdit=operation===SHELL_WRITE&&mode==='command'&&receipt?.replayed===false;
+   if(result.kind==='committed'&&(options.dropCommittedOnce||web?.dropEditResponseOnce&&edit||web?.dropSiteResponseOnce&&siteEdit||web?.dropShellResponseOnce&&shellEdit)&&!dropped){dropped=true;errorCode='C_REPLY_DROPPED';res.destroy();return;}
    const status=result.kind==='receipt-expired'?410:result.kind==='conflict'?409:result.kind==='invalid'?422
     :result.kind==='unavailable'||result.kind==='unknown-outcome'?503:200;
    // No awaits between the final delivery check and res.end.

@@ -4,8 +4,10 @@ import type { RequestJson, RequestRecord } from '../../src/projects/repository.d
 import { PROJECT_INGEST_TEST_PROFILE as limits } from './ingest-profile';
 import type { ProjectCommandInspection, ProjectDecodeCode, ProjectDecodeCounters } from './ingest-profile';
 
+import { SITE_PROJECT_PROFILE, SITE_WRITE } from '../../src/projects/site-manifest.dto';
+import { SHELL_WRITE } from '../../src/projects/site-shell.dto';
 import { isWebPageCommand } from './b-test-web-page-command';
-import { isWebPageOperation, WEB_PAGE_MANIFEST_PROFILE } from '../../src/projects/web-page-repository.dto';
+import { isWebPageOperation, COMPONENT_PAGE_MANIFEST_PROFILE, WEB_PAGE_MANIFEST_PROFILE } from '../../src/projects/web-page-repository.dto';
 
 const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
 const byteLength = Object.getOwnPropertyDescriptor(typedArray, 'byteLength')!.get!;
@@ -72,7 +74,7 @@ function inspectClosedDto(operation: string, root: RequestJson, extended: boolea
       const projection = { ...root };
       for (const field of ['revision', 'expectedRevision', 'sourceRevision']) {
         const ref = root[field];
-        if (dataRecord(ref) && dataRecord(ref.integrity) && ref.integrity.byteDomain === WEB_PAGE_MANIFEST_PROFILE) {
+        if (dataRecord(ref) && dataRecord(ref.integrity) && [WEB_PAGE_MANIFEST_PROFILE, COMPONENT_PAGE_MANIFEST_PROFILE, SITE_PROJECT_PROFILE].includes(String(ref.integrity.byteDomain))) {
           projection[field] = { ...ref, integrity: { ...ref.integrity, byteDomain: 'zarya.project-manifest.jcs/v1' } };
         }
       }
@@ -187,7 +189,9 @@ function inspectOwned(operation: string, input: Uint8Array, handoff?: { data?: R
           const record: DataRecord = Object.create(null); attach(record);
           stack.push({ kind: 'object', record, keys: new Set(), key: '', state: 'first-key' });
         } else {
-          const items: RequestJson[] = []; unsupportedValues = true; attach(items);
+          const items: RequestJson[] = [];
+          if (!(extended && (operation === SITE_WRITE || operation === SHELL_WRITE))) unsupportedValues = true;
+          attach(items);
           stack.push({ kind: 'array', items, state: 'first-value' });
         }
       } else if (c === '"') attach(stringToken(false));

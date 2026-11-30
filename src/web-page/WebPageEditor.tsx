@@ -1,56 +1,16 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import type { WebPageV01 } from './contract';
-import eventTemplate from '../../tests/fixtures/web-page/event.valid.json';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { WebPageRenderer } from './WebPageRenderer';
-import { validateWebPage, type WebPageIssue } from './validate';
+import { SECTION_LIMIT } from './component-page';
+import { SectionInspector } from './SectionInspector';
+import type { EventSession as Session } from './useEventSession';
 import { BrandMark, Glyph, PanelHeading, Status } from '../studio/Controls';
 import { ThemeSelect } from '../studio/Theme';
 import { Modal } from '../workspace/Overlays';
-import { WebPageLayers, layers, type Layer } from './WebPageLayers';
+import { WebPageLayers, layers, sectionLayer, type Layer, type SharedLayer } from './WebPageLayers';
 import { useNarrow } from '../workspace/Navigation';
 
-export function useEventSession(initial: WebPageV01 = eventTemplate as WebPageV01, storage?: {
-  onDraftChange: (dirty: boolean) => void;
-  onApply: (page: WebPageV01) => void;
-}) {
-  const [accepted, setAccepted] = useState(() => validateWebPage(JSON.stringify(initial)));
-  const [heading, setHeading] = useState(initial.hero.heading);
-  const [body, setBody] = useState(initial.hero.body.text);
-  const [issue, setIssue] = useState<WebPageIssue>();
-  const [feedback, setFeedback] = useState('Локальный шаблон');
-  const dirty = accepted.valid && (heading !== accepted.value.hero.heading || body !== accepted.value.hero.body.text);
+export { useEventSession } from './useEventSession';
 
-  function apply(event: FormEvent) {
-    event.preventDefault();
-    if (!accepted.valid) return false;
-    const page = accepted.value;
-    const candidate = validateWebPage(JSON.stringify({
-      ...page, hero: { ...page.hero, heading, body: { ...page.hero.body, text: body } },
-    }));
-    if (!candidate.valid) { setIssue(candidate.issue); return false; }
-    setAccepted(candidate); setHeading(candidate.value.hero.heading); setBody(candidate.value.hero.body.text);
-    setIssue(undefined); setFeedback('Применено в сессии');
-    storage?.onApply(candidate.value);
-    return true;
-  }
-  function cancel() {
-    if (!accepted.valid) return;
-    setHeading(accepted.value.hero.heading); setBody(accepted.value.hero.body.text); setIssue(undefined);
-    setFeedback('Черновик отменён');
-    storage?.onDraftChange(false);
-  }
-  return { accepted, heading, body, issue, dirty, feedback, apply, cancel,
-    editHeading: (value: string) => {
-      setIssue(undefined); setHeading(value);
-      if (accepted.valid) storage?.onDraftChange(value !== accepted.value.hero.heading || body !== accepted.value.hero.body.text);
-    },
-    editBody: (value: string) => {
-      setIssue(undefined); setBody(value);
-      if (accepted.valid) storage?.onDraftChange(heading !== accepted.value.hero.heading || value !== accepted.value.hero.body.text);
-    } };
-}
-
-type Session = ReturnType<typeof useEventSession>;
 const widths = { Desktop: 1080, Tablet: 768, Mobile: 390 };
 type Device = keyof typeof widths | 'Custom';
 const deviceIcons = { Desktop: 'desktop', Tablet: 'tablet', Mobile: 'mobile', Custom: 'ruler' } as const;
@@ -108,14 +68,26 @@ function Inspector({ layer, session, onPreview }: { layer: Layer | null; session
   </form>;
 }
 
-export function WebPageEditor({ session, onBack, storageControls }: { session: Session; onBack: () => void; storageControls?: ReactNode }) {
+export type SharedPageChrome = {
+  render: (layer: SharedLayer, select?: (trigger: HTMLElement) => void) => ReactNode;
+  inspect: (layer: SharedLayer) => ReactNode;
+};
+
+export function WebPageEditor({ session, onBack, storageControls, projectLabel, shared, initialPreview = false, initialSelection, onSelectionChange, onPreviewChange, pageTitle = 'Страница события' }: {
+  session: Session; onBack: () => void; storageControls?: ReactNode; pageTitle?: string; projectLabel?: string; shared?: SharedPageChrome; initialPreview?: boolean; initialSelection?: Layer | null; onSelectionChange?: (layer: Layer) => void;
+  onPreviewChange?: () => void;
+}) {
   const narrow = useNarrow();
   const [device, setDevice] = useState<Device>(() => window.innerWidth < 550 ? 'Mobile' : window.innerWidth <= 800 ? 'Tablet' : 'Desktop');
-  const [preview, setPreview] = useState(false);
+  const [preview, setPreview] = useState(initialPreview);
+  function changePreview(value: boolean) {
+    onPreviewChange?.();
+    setPreview(value);
+  }
   const [customWidth, setCustomWidth] = useState(1024);
   const [zoom, setZoom] = useState('fit');
   const [available, setAvailable] = useState(0);
-  const [selected, setSelected] = useState<Layer | null>(session.dirty ? 'hero' : null);
+  const [selected, setSelected] = useState<Layer | null>(initialSelection ?? (session.dirty ? 'hero' : null));
   const [panel, setPanel] = useState<'layers' | 'inspector' | null>(null);
   const stage = useRef<HTMLDivElement>(null);
   const paper = useRef<HTMLDivElement>(null);
@@ -128,6 +100,8 @@ export function WebPageEditor({ session, onBack, storageControls }: { session: S
   const width = device === 'Custom' ? customWidth : widths[device];
   const scale = zoom === 'fit' ? Math.min(1, available / width) : Number(zoom);
   const { accepted } = session;
+  const activeSection = session.sections.find(item => sectionLayer(item.id) === selected);
+  const activeLayer = selected?.startsWith('section:') && !activeSection ? null : selected;
   useEffect(() => { title.current?.focus(); }, []);
   useEffect(() => { if (!narrow) setPanel(null); }, [narrow]);
   useLayoutEffect(() => {
@@ -157,42 +131,77 @@ export function WebPageEditor({ session, onBack, storageControls }: { session: S
     observer.observe(element);
     return () => observer.disconnect();
   }, [accepted.valid, preview, narrow]);
-  function select(layer: Layer, reveal = false) {
+  function select(layer: Layer, reveal = false, trigger?: HTMLElement) {
     setSelected(layer);
+    onSelectionChange?.(layer);
     if (narrow) {
-      returnFocus.current = inspectorTrigger.current;
+      returnFocus.current = trigger ?? inspectorTrigger.current;
       setPanel('inspector');
     }
     else inspectorTitle.current?.focus({ preventScroll: true });
-    if (reveal) paper.current?.querySelector(layers.find(row => row.id === layer)!.selector)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (reveal) {
+      const selector = layer.startsWith('section:')
+        ? '[data-section-id="' + CSS.escape(layer.slice(8)) + '"]'
+        : layers.find(row => row.id === layer)?.selector ?? '[data-site-shell=' + layer + ']';
+      paper.current?.querySelector(selector)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
   }
-  const status = session.dirty ? 'Есть черновик' : session.feedback;
-  const tree = <WebPageLayers selected={selected} onSelect={layer => select(layer, true)} />;
+  const status = session.pending ? 'Есть черновик' : session.feedback;
+  const tree = <>
+    {session.components && <div className="ze-section-actions"><button type="button" className="z-button"
+      disabled={session.locked || session.sections.length >= SECTION_LIMIT} onClick={() => {
+        const id = session.addSection();
+        if (id) select(sectionLayer(id));
+      }}><Glyph name="plus" />Добавить секцию «Текст»</button></div>}
+    <WebPageLayers pageTitle={pageTitle} selected={activeLayer} onSelect={layer => select(layer, true)}
+      sections={session.sections} draftSections={session.drafts} shared={!!shared} />
+  </>;
+  function properties(onPreview?: () => void) {
+    if (selected === 'site-header' || selected === 'site-footer') {
+      return shared ? shared.inspect(selected) : <Inspector session={session} layer={null} onPreview={onPreview} />;
+    }
+    if (activeSection) return <SectionInspector key={activeSection.id} section={activeSection} session={session}
+      pageTitle={pageTitle} onRemove={() => select('program', true)} />;
+    return <Inspector session={session} layer={activeLayer} onPreview={onPreview} />;
+  }
   return <main ref={shell} className="ze-shell" data-preview={preview}>
     <header className="ze-toolbar"><div className="ze-identity"><button onClick={onBack} className="ze-back" aria-label="К Workspace"><BrandMark /><Glyph name="back" /></button>
-      <div><small>{storageControls ? 'Синтетический режим' : 'Открытые мастерские · Шаблон'}</small><h1 ref={title} tabIndex={-1}>Страница события</h1></div></div>
+      <div><small>{storageControls ? (projectLabel ?? 'Синтетический режим') : 'Открытые мастерские · Шаблон'}</small><h1 ref={title} tabIndex={-1}>{pageTitle}</h1></div></div>
       <div className="zs-switch ze-devices" role="group" aria-label="Размер страницы">{(Object.keys(deviceIcons) as Device[]).map(value =>
         <button key={value} aria-label={value} title={value} aria-pressed={device === value} onClick={() => setDevice(value)}><Glyph name={deviceIcons[value]} /></button>)}</div>
       <div className="ze-actions"><ThemeSelect />{!storageControls && <Status tone={session.dirty ? 'draft' : session.feedback === 'Применено в сессии' ? 'ok' : 'neutral'}>{status}</Status>}
-        <button ref={previewTrigger} className="z-button" onClick={() => setPreview(!preview)} aria-label={preview ? 'В редактор' : 'Preview'}><Glyph name={preview ? 'back' : 'eye'} /><span>{preview ? 'В редактор' : 'Preview'}</span></button></div>
+        <button ref={previewTrigger} className="z-button" onClick={() => changePreview(!preview)} aria-label={preview ? 'В редактор' : 'Preview'}><Glyph name={preview ? 'back' : 'eye'} /><span>{preview ? 'В редактор' : 'Preview'}</span></button></div>
     </header>
     {storageControls}
+    {session.components && !preview && <div className="ze-history" role="group" aria-label="История действий страницы">
+      <button type="button" className="z-button" disabled={!session.canUndo} onClick={() => session.travel('undo')}>Undo</button>
+      <button type="button" className="z-button" disabled={!session.canRedo} onClick={() => session.travel('redo')}>Redo</button>
+      <span aria-live="polite">{session.pending ? 'Примените или отмените черновики' : session.feedback}</span>
+    </div>}
     {!accepted.valid ? <p role="alert">{accepted.issue.path} · {accepted.issue.message}</p> : <div className="ze-layout">
       {!preview && !narrow && <aside className="ze-side"><PanelHeading icon="layers">Слои</PanelHeading>{tree}</aside>}
       <section className="ze-stage" aria-label={preview ? 'Preview WebPage' : 'Canvas WebPage'}>
-        <div className="ze-stagebar"><span><Glyph name={preview ? 'eye' : 'window'} />{preview ? 'Preview' : 'Canvas'}{preview && session.dirty && <small>{storageControls ? 'Применённая версия' : 'Подтверждённая версия'}</small>}</span>
+        <div className="ze-stagebar"><span><Glyph name={preview ? 'eye' : 'window'} />{preview ? 'Preview' : 'Canvas'}{preview && session.pending && <small>{storageControls ? 'Применённая версия' : 'Подтверждённая версия'}</small>}</span>
           <label>Масштаб <select value={zoom} onChange={e => setZoom(e.target.value)} aria-label="Масштаб"><option value="fit">Вписать</option>{[0.5, 0.75, 1].map(z => <option key={z} value={z}>{z * 100}%</option>)}</select></label></div>
         {device === 'Custom' && <CustomWidth width={customWidth} onWidth={setCustomWidth} />}
         <div className="ze-scroll" ref={stage}><div className="ze-workarea" style={{ width: Math.max(available, width * scale) }}>
           <div className="ze-paper-label"><span>{device}</span><code>{width} px · {Math.round(scale * 100)}%</code></div>
-          <div ref={paper} className="zwp-viewport" data-viewport={device} data-selection={preview ? undefined : selected}
+          <div ref={paper} className={'zwp-viewport' + (shared ? ' site-shell-paper' : '')} data-viewport={device} data-selection={preview ? undefined : activeLayer}
             style={{ width, zoom: scale || 1 }} onClick={event => {
               if (preview || !(event.target instanceof Element)) return;
               if (event.target.closest('a')) event.preventDefault();
               const target = event.target;
+              const part = target.closest('[data-site-shell]')?.getAttribute('data-site-shell');
+              if (shared && (part === 'site-header' || part === 'site-footer')) {
+                if (!target.closest('button,a')) select(part);
+                return;
+              }
               const hit = layers.find(row => row.id !== 'hero' && target.closest(row.selector));
               select(hit?.id ?? 'hero');
-            }}><WebPageRenderer page={accepted.value} /></div></div></div>
+            }}>{shared?.render('site-header', preview ? undefined : trigger => select('site-header', false, trigger))}
+            <WebPageRenderer page={accepted.value} selectedSection={preview ? undefined : activeSection?.id}
+              onSelectSection={preview ? undefined : (id, trigger) => select(sectionLayer(id), false, trigger)} />
+            {shared?.render('site-footer', preview ? undefined : trigger => select('site-footer', false, trigger))}</div></div></div>
         {narrow && !preview && <div className="ze-mobile-tools"><button aria-haspopup="dialog" onClick={e => {
           returnFocus.current = e.currentTarget; setPanel('layers');
         }}><Glyph name="layers" />Слои</button>
@@ -200,13 +209,13 @@ export function WebPageEditor({ session, onBack, storageControls }: { session: S
             returnFocus.current = e.currentTarget; setPanel('inspector');
           }}><Glyph name="controls" />Inspector</button></div>}
       </section>
-      {!preview && !narrow && <aside className="ze-side ze-right" aria-label="Inspector WebPage"><h2 ref={inspectorTitle} tabIndex={-1} className="zs-panel-heading"><Glyph name="controls" />Inspector</h2><Inspector session={session} layer={selected} /></aside>}
+      {!preview && !narrow && <aside className="ze-side ze-right" aria-label="Inspector WebPage"><h2 ref={inspectorTitle} tabIndex={-1} className="zs-panel-heading"><Glyph name="controls" />Inspector</h2>{properties()}</aside>}
     </div>}
     <Modal key={panel === 'layers' ? 'layers' : 'inspector'} title={panel === 'layers' ? 'Слои' : 'Inspector'}
       open={narrow && !!panel} onClose={() => setPanel(null)} dismissLabel="На холст" returnFocusRef={returnFocus} returnFocusSelector=".ze-identity h1">
-      {panel === 'layers' ? tree : <Inspector layer={selected} session={session} onPreview={() => {
+      {panel === 'layers' ? tree : properties(() => {
         returnFocus.current = previewTrigger.current;
-        setPanel(null); setPreview(true);
-      }} />}</Modal>
+        setPanel(null); changePreview(true);
+      })}</Modal>
   </main>;
 }

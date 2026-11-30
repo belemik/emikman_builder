@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const palettes = {
-  light: { background: 'rgb(245, 244, 241)', panel: 'rgb(255, 255, 255)', field: 'rgb(255, 255, 255)' },
-  dark: { background: 'rgb(20, 21, 23)', panel: 'rgb(27, 28, 30)', field: 'rgb(32, 33, 36)' },
+  light: { background: 'rgb(244, 245, 245)', panel: 'rgb(255, 255, 255)', field: 'rgb(251, 252, 252)' },
+  dark: { background: 'rgb(20, 23, 27)', panel: 'rgb(27, 31, 36)', field: 'rgb(21, 25, 30)' },
 };
 
 async function pageAppearance(page: Page) {

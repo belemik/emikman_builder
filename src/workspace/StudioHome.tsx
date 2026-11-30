@@ -30,7 +30,7 @@ export function StudioHome({ state, onDraft, onSend, onSource, onScenario, onExa
   useEffect(() => { if (conversation.current) conversation.current.scrollTop = conversation.current.scrollHeight; }, [state.thread.length]);
   const scenarioIcons = { scratch: 'page', figma: 'layers', redesign: 'controls', prototype: 'window' } as const;
   return <main className="zs-home">
-    <div className="zs-chat-head"><div><p className="zs-kicker"><Glyph name="spark" /> AI-чат</p><h1>{state.thread.length ? 'Обсудим вашу идею' : 'Что создадим сегодня?'}</h1></div><div aria-hidden="true" className="zs-sun"/></div>
+    <div className="zs-chat-head"><div><p className="zs-kicker"><Glyph name="spark" /> AI-чат</p><h1>{state.thread.length ? 'Обсудим вашу идею' : 'Что создадим сегодня?'}</h1></div></div>
     {!!state.thread.length && <div ref={conversation} className="zs-conversation"><Thread messages={state.thread} /><button className="z-button" onClick={onExample}>Открыть пример в Canvas</button></div>}
     <ChatComposer context={direction} onDirection={onDirection} draft={state.draft} onDraft={onDraft} onSend={onSend} onSource={onSource} />
     {!chatOnly && <><div className="zs-shortcuts" aria-label="Сценарии создания">{scenarios.map(item => <button type="button" className="z-scenario" key={item.id} onClick={() => onScenario(item.id)} title={item.note}><Glyph name={scenarioIcons[item.id]} />{item.title}</button>)}</div>

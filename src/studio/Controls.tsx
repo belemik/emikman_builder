@@ -16,7 +16,7 @@ const paths = {
   tablet: 'M5 2h14v20H5z M11 19h2',
   mobile: 'M7 2h10v20H7z M11 19h2',
   eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
-  back: 'm14 5-7 7 7 7', plus: 'M12 4v16 M4 12h16',
+  back: 'm14 5-7 7 7 7', forward: 'm10 5 7 7-7 7', plus: 'M12 4v16 M4 12h16',
   window: 'M3 4h18v16H3z M3 9h18', controls: 'M3 7h5m5 0h8M3 17h10m5 0h3 M8 4h5v6H8z M13 14h5v6h-5z',
   spark: 'm12 2 2.5 7.5L22 12l-7.5 2.5L12 22l-2.5-7.5L2 12l7.5-2.5z',
   panel: 'M3 4h18v16H3z M9 4v16',
