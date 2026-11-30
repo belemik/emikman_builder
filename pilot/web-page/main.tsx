@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { WebPageEditor, useEventSession, type SharedPageChrome } from '../../src/web-page/WebPageEditor';
 import { defaultShell, ShellInspector, SiteShellPart } from './SiteShell';
@@ -216,15 +216,16 @@ function ConflictRecovery({ edits, structure, shell, onBack }: {
   </section>;
 }
 
-function StudioEditor({ active, document, projectLabel, onBack, controls, shared, initialPreview, promoting, onDraftChange, onApply }: {
+function StudioEditor({ active, document, projectLabel, onBack, controls, shared, initialPreview, promoting, onPreviewChange, onDraftChange, onApply }: {
   active: boolean; document: OpenDocument; projectLabel: string; onBack: () => void; controls: ReactNode; shared?: SharedPageChrome; initialPreview: boolean; promoting: boolean;
+  onPreviewChange: () => void;
   onDraftChange: (draft: PageDraft | null) => void; onApply: (page: EditableWebPage, draft: PageDraft | null) => void;
 }) {
   const [selection, setSelection] = useState<Layer | null>(null);
   const savedVersion = promoting ? '0.2' : document.confirmed.context.contract;
   const session = useEventSession(document.initial, { onDraftChange, onApply, savedVersion, locked: false });
   return active ? <WebPageEditor session={session} projectLabel={projectLabel} pageTitle={document.savedTitle} onBack={onBack} storageControls={controls} shared={shared} initialPreview={initialPreview}
-    initialSelection={selection} onSelectionChange={setSelection} /> : null;
+    initialSelection={selection} onSelectionChange={setSelection} onPreviewChange={onPreviewChange} /> : null;
 }
 
 function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
@@ -308,6 +309,24 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   const [receiptDrafts, setReceiptDrafts] = useState<readonly ReceiptDraft[]>([]);
   const writing = useRef(false);
   const listRequest = useRef(0);
+  const pageRead = useRef<symbol | null>(null);
+  const [readingPage, setReadingPage] = useState(false);
+  const cancelPageRead = useCallback(() => {
+    if (pageRead.current === null) return;
+    pageRead.current = null;
+    setReadingPage(false);
+  }, []);
+
+  // Invalidate the read when its session, project pin or view is replaced.
+  useLayoutEffect(() => {
+    setReadingPage(false);
+    return () => { pageRead.current = null; };
+  }, [token, projectRevision, siteView, needsReauth]);
+
+  function changeSiteView(view: SiteView) {
+    cancelPageRead();
+    setSiteView(view);
+  }
 
   useEffect(() => {
     if (!hasDrafts && !siteDraft && !shellDraft && !pending && receiptDrafts.length === 0) return;
@@ -362,6 +381,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
 
   async function replaceSession(password: string) {
     if (!session || writing.current || status === 'busy' || reauth === 'checking' || signingOut) return;
+    cancelPageRead();
     setReauth('checking');
     let candidate: BrowserSession | undefined;
     try {
@@ -403,7 +423,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   }
 
   async function write(command: Command, reconcile = false) {
-    if (writing.current || needsReauth || reauth === 'checking' || status === 'receipt-expired') return;
+    if (writing.current || pageRead.current !== null || needsReauth || reauth === 'checking' || status === 'receipt-expired') return;
     writing.current = true;
     const sentDraft = reconcile ? submittedSiteDraft : siteDraft;
     if (command.op === SITE_WRITE && !reconcile) setSubmittedSiteDraft(sentDraft);
@@ -512,37 +532,50 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     }
   }
 
-  async function reopen(locator: Locator, listing?: WebPageDocumentSummary, view: SiteView = 'editor') {
+  async function reopen(locator: Locator, listing?: WebPageDocumentSummary, view: SiteView = 'editor', inEditorPreview = false) {
+    if (writing.current || pending || needsReauth || reauth === 'checking' || signingOut) return;
     const previous = status;
-    setStatus('busy');
-    setRecovered(false);
+    const intent = Symbol();
+    const route = siteView === 'site' ? window.location.hash : undefined;
+    const isCurrent = () => pageRead.current === intent && (route === undefined || route === window.location.hash);
+    pageRead.current = intent;
+    setReadingPage(true);
     try {
       const response = await dispatch(token, readPage(locator));
+      if (!isCurrent()) return;
       if (response.kind === 'session-expired') {
         setNeedsReauth(true);
         setStatus('auth-required');
-        return false;
+        setRecovered(false);
+        return;
       }
       const result = await openPage(response, locator);
+      if (!isCurrent()) return;
       if (listing && (result.confirmed.revisionId !== listing.revisionId || result.confirmed.sha256 !== listing.sha256)) {
         throw Error('C_WEB_LIST_REVISION');
       }
       showDocument(result.confirmed, result.page);
-      if (!projectRevision) {
-        setProjectRevision(result.confirmed.revision);
-        setSiteView(view);
-      }
+      if (!projectRevision) setProjectRevision(result.confirmed.revision);
+      setEditorPreviewTarget(inEditorPreview ? result.confirmed.documentId : undefined);
+      setSiteView(view);
+      setRecovered(false);
       setStatus(previous === 'conflict' || previous === 'write-rejected' || previous === 'receipt-expired' && projectRevision ? previous : 'opened');
-      return true;
     } catch {
-      setStatus(previous === 'conflict' || previous === 'write-rejected' || previous === 'receipt-expired' ? previous : 'denied');
-      return false;
+      if (isCurrent()) {
+        setRecovered(false);
+        setStatus(previous === 'conflict' || previous === 'write-rejected' || previous === 'receipt-expired' ? previous : 'denied');
+      }
+    } finally {
+      if (pageRead.current === intent) cancelPageRead();
     }
   }
 
-  async function selectPage(doc: WebPageDocumentSummary, inPreview = false, openEditor = false) {
-    if (!projectRevision || status === 'busy' || pending || reauth === 'checking'
-      || (!openEditor && doc.documentId === activeId)) return;
+  function selectPage(doc: WebPageDocumentSummary, inPreview = false, openEditor = false) {
+    if (!projectRevision || doc.revision.projectId !== projectRevision.projectId
+      || writing.current || pending || needsReauth || reauth === 'checking' || signingOut) return;
+    cancelPageRead();
+    if (!openEditor && doc.documentId === activeId) return;
+    const view = openEditor ? 'editor' : siteView;
     const openedPage = opened.get(doc.documentId);
     if (openedPage) {
       if (openEditor && (doc.revision.id !== projectRevision.id || openedPage.confirmed.revisionId !== doc.revisionId
@@ -554,19 +587,20 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       setRecovered(false);
       setReauth('idle');
       setStatus(status === 'conflict' || status === 'write-rejected' || status === 'receipt-expired' ? status : 'opened');
+      setEditorPreviewTarget(inPreview ? doc.documentId : undefined);
+      setSiteView(view);
     } else {
       // A listing can observe another writer. Select from the project's pinned
       // snapshot so switching pages does not advance CAS for local drafts.
       const sameRevision = doc.revision.id === projectRevision.id;
       if (openEditor && !sameRevision) { setStatus('denied'); return; }
-      if (!await reopen({ revision: projectRevision, documentId: doc.documentId }, sameRevision ? doc : undefined)) return;
+      void reopen({ revision: projectRevision, documentId: doc.documentId }, sameRevision ? doc : undefined, view, inPreview);
     }
-    setEditorPreviewTarget(inPreview ? doc.documentId : undefined);
-    if (openEditor) setSiteView('editor');
   }
 
   function reopenReference(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    cancelPageRead();
     const locator = parseLocator(locatorText);
     if (!locator) { setStatus('invalid'); return; }
     void reopen(locator);
@@ -589,6 +623,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
 
   function back() {
     if (status === 'busy' || reauth === 'checking') return;
+    cancelPageRead();
     if (status === 'receipt-expired') { recoverWorkspace(); return; }
     if (pending || hasDrafts || siteDraft || shellDraft) {
       setLeaving('workspace');
@@ -598,6 +633,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   }
 
   function leaveWorkspace() {
+    cancelPageRead();
     setLeaving(null);
     if (confirmed) setLocatorText(JSON.stringify({ revision: confirmed.revision, documentId: confirmed.documentId }));
     setPending(null); setLastWrite(undefined); setOpened(new Map()); setActiveId(undefined); setProjectRevision(undefined);
@@ -609,6 +645,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
 
   async function signOut() {
     if (signingOut || status === 'busy' || reauth === 'checking') return;
+    cancelPageRead();
     setSigningOut(true);
     setLogoutError(false);
     try {
@@ -622,6 +659,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
 
   const logout = <button className="z-button" type="button"
     disabled={signingOut || status === 'busy' || reauth === 'checking'} onClick={() => {
+      cancelPageRead();
       setLogoutError(false);
       setLeaving('logout');
     }}>Выйти из сессии</button>;
@@ -660,9 +698,11 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   const writingSite = lastWrite === SITE_WRITE;
   const writingShell = lastWrite === SHELL_WRITE;
   const shellHasNewerEdits = writingShell && status === 'saved' && shellDraft !== null;
-  const display = shellHasNewerEdits || (siteView === 'editor' && !writingShell && edited && (status === 'saved' || status === 'opened')) ? 'dirty' : status;
+  const display = readingPage ? 'busy'
+    : shellHasNewerEdits || (siteView === 'editor' && !writingShell && edited && (status === 'saved' || status === 'opened')) ? 'dirty' : status;
   const hideStatus = display === 'idle' || siteVisible && (display === 'opened' || display === 'saved' && (!writingSite || siteDraft));
   let statusText = labels[display];
+  if (readingPage) statusText = 'Открываем страницу…';
   if (display === 'dirty') statusText = active?.draft ? 'Черновик' : 'Применено в сессии';
   if (display === 'busy' && pending) statusText = writingSite ? 'Сохраняем структуру…' : 'Сохранение…';
   if (display === 'saved' && writingSite) statusText = 'Структура сохранена';
@@ -671,7 +711,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   if (writingShell && display === 'busy' && pending) statusText = 'Сохраняем общую оболочку…';
   if (lastWrite && isWebPageSave(lastWrite) && display === 'site-capacity') statusText = 'Очередь занята. Правки этой страницы сохранены во вкладке. Нажмите «Сохранить» ещё раз.';
   if (writingShell && display === 'site-capacity') statusText = 'Очередь занята. Правки остались в этой вкладке. Нажмите «Сохранить Site Shell» ещё раз.';
-  if (recovered) {
+  if (recovered && !readingPage) {
     statusText = writingShell ? (shellHasNewerEdits ? 'Черновик оболочки · предыдущая версия подтверждена по receipt' : 'Общая оболочка сохранена · результат восстановлен по receipt')
       : writingSite ? 'Структура сохранена · результат восстановлен по receipt'
       : edited ? 'Изменено · предыдущая ревизия подтверждена по receipt' : 'Сохранено · результат восстановлен по receipt';
@@ -695,7 +735,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       onSubmit={authorize} onChange={() => setLoginError('')} />
   </StudioDocumentWorkspace>;
   if (!active) return <StudioDocumentWorkspace actions={<div className="zs-row live-actions">
-    <button className="z-button z-primary" type="button" disabled={locked || status === 'receipt-expired'}
+    <button className="z-button z-primary" type="button" disabled={locked || readingPage || status === 'receipt-expired'}
       onClick={() => void write(createProject(JSON.stringify(eventPage)))}><Glyph name="plus" />Создать проект сайта</button>
     {message}{authNotice}{reconciliation}{logout}
   </div>}>
@@ -731,7 +771,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     {leaveDialog}
   </StudioDocumentWorkspace>;
 
-  const writeBlocked = locked || status === 'conflict' || status === 'write-rejected' || status === 'receipt-expired';
+  const writeBlocked = locked || readingPage || status === 'conflict' || status === 'write-rejected' || status === 'receipt-expired';
   const canAdd = !writeBlocked && siteComplete && siteDocuments.length < SITE_PAGE_LIMIT;
   function appendPage() {
     if (!projectRevision || !canAdd) return;
@@ -778,7 +818,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         <Glyph name="plus" />Добавить страницу
       </button>
       <button className="z-button" type="button" disabled={!projectRevision || status === 'busy' || reauth === 'checking' || signingOut}
-        onClick={() => setSiteView('structure')}>Структура сайта</button>
+        onClick={() => changeSiteView('structure')}>Структура сайта</button>
       <details className="live-guide"><summary aria-label="О названиях страниц и черновиках">О страницах</summary><p id={pageGuide}>Названия страниц берутся из сохранённых заголовков Hero. {draftLifetime}</p></details>
     </nav>
     <div className="live-save" data-state={display}>
@@ -821,10 +861,11 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         </section>}</>}
       onAdd={appendPage} onSave={manifest => void write(saveSite(projectRevision, manifest))}
       onRetry={() => setSiteRead(undefined)}
-      onView={setSiteView} onWorkspace={back} onDraftChange={setSiteDraft}
+      onView={changeSiteView} onWorkspace={back} onDraftChange={setSiteDraft} onPreviewNavigate={cancelPageRead}
       onEdit={doc => { if (!locked) void selectPage(doc, false, true); }} />}
     {[...opened].map(([id, doc]) => <StudioEditor key={id} active={id === activeId && siteView === 'editor'}
       document={doc} projectLabel={projectLabel} onBack={back} controls={controls} shared={chrome} initialPreview={editorPreviewTarget === id} promoting={promotingDocumentId === id}
+      onPreviewChange={cancelPageRead}
       onDraftChange={draft => { updateDocument(id, { draft }); setRecovered(false); }}
       onApply={(accepted, draft) => { updateDocument(id, { accepted, draft }); setRecovered(false); }} />)}
     {leaveDialog}

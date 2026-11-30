@@ -2253,3 +2253,231 @@ test('mixed WebPage versions keep the shell and page A pin while page B recovers
     await fresh.close();
   } finally { await cleanup(children); }
 });
+
+const navigationRead = '/commands/read-web-page-v1';
+const pageA = 'День открытых мастерских';
+const pageB = 'Вторая страница события';
+const pageC = 'Страница события 3';
+
+async function navigationSite(page: Page, server: Instance, secondProject = false) {
+  await enter(page, server);
+  await create(page);
+  const strip = page.getByRole('navigation', { name: 'Страницы проекта' });
+  const ids: Record<string, string> = {};
+  for (const title of [pageB, pageC]) {
+    const added = page.waitForResponse(r => r.url().endsWith('/commands/add-web-page-document-v1'));
+    await strip.getByRole('button', { name: 'Добавить страницу' }).click();
+    ids[title] = (await (await added).json()).result.receipt.document.documentId;
+    await expect(strip.getByRole('button', { name: title })).toHaveAttribute('aria-current', 'page');
+  }
+  await strip.getByRole('button', { name: 'Структура сайта' }).click();
+  const rows = page.getByRole('list', { name: 'Порядок страниц' });
+  const row = (title: string) => rows.getByRole('listitem').filter({ has: page.locator('input[value="' + title + '"]') });
+  await row(pageA).getByRole('radio', { name: 'Главная' }).check();
+  await row(pageB).getByLabel('Slug').fill('beta');
+  await row(pageC).getByLabel('Slug').fill('gamma');
+  await page.getByRole('button', { name: 'Сохранить структуру' }).click();
+  await expect(page.getByText('Открыта подтверждённая структура сайта.')).toBeVisible();
+  await page.getByRole('button', { name: 'К Workspace' }).click();
+  const docs = page.getByRole('region', { name: 'Мои документы' });
+  if (secondProject) {
+    const created = page.waitForResponse(r => r.url().endsWith('/commands/create-web-page-project-v1'));
+    await page.getByRole('button', { name: 'Создать проект сайта' }).click();
+    const receipt = (await (await created).json()).result.receipt;
+    ids.other = receipt.document.documentId;
+    ids.otherProject = receipt.revision.projectId;
+    const mine = docs.getByRole('region', { name: /^Проект сайта/ }).filter({ hasNot: page.getByRole('button', { name: pageB, exact: true }) });
+    await mine.getByRole('button', { name: pageA, exact: true }).click();
+    await edit(page, 'Другой проект');
+    await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+    await expect(page.getByTestId('storage-status')).toHaveText('Сохранено');
+    await page.getByRole('button', { name: 'К Workspace' }).click();
+  }
+  await docs.getByRole('button', { name: pageA, exact: true }).click();
+  await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+  return { ids, strip, docs };
+}
+
+async function openSitePreview(page: Page) {
+  await page.getByRole('navigation', { name: 'Страницы проекта' }).getByRole('button', { name: 'Структура сайта' }).click();
+  await page.getByRole('button', { name: 'Preview сайта', exact: true }).click();
+  const preview = page.getByRole('region', { name: 'Preview сайта' });
+  await expect(preview.locator('article').getByRole('heading', { name: pageA, exact: true })).toBeVisible();
+  return preview;
+}
+
+async function holdNavigationRead(page: Page, documentId: string, failure = false) {
+  let release = () => {}, started = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const dispatched = new Promise<void>(resolve => { started = resolve; });
+  const matches = (request: { url(): string; postDataJSON(): { documentId?: string } }) =>
+    request.url().endsWith(navigationRead) && request.postDataJSON().documentId === documentId;
+  const pattern = '**' + navigationRead;
+  let intercepted = false;
+  await page.route(pattern, async route => {
+    if (intercepted || !matches(route.request())) { await route.fallback(); return; }
+    intercepted = true;
+    started();
+    await gate;
+    if (failure) await route.fulfill({ status: 503, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY', outcome: 'NOT_ADMITTED' } });
+    else await route.continue();
+  });
+  return { dispatched, release, matches, async finish() {
+    const response = page.waitForResponse(r => matches(r.request()));
+    release();
+    const completed = await response;
+    await completed.finished();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    return completed.status();
+  } };
+}
+
+for (const failure of [false, true]) {
+  test('navigation race: late B ' + (failure ? 'failure' : 'success') + ' leaves Preview C selected', async ({ page }, info) => {
+    const children: Instance[] = [];
+    try {
+      const server = await start(children);
+      const { ids, strip } = await navigationSite(page, server);
+      await edit(page, 'Применённый заголовок A');
+      await page.getByLabel(/^Основной текст/).fill('Неприменённый текст A · 😀');
+      const preview = await openSitePreview(page);
+      await preview.getByRole('link', { name: pageB, exact: true }).click();
+      await expect(preview.locator('article').getByRole('heading', { name: pageB, exact: true })).toBeVisible();
+      const editPreview = preview.getByRole('button', { name: 'Редактировать эту страницу' });
+      const late = await holdNavigationRead(page, ids[pageB], failure);
+      let writes = 0;
+      page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v1')) writes++; });
+      try {
+        await editPreview.press('Enter');
+        await late.dispatched;
+        await preview.getByRole('link', { name: pageC, exact: true }).click();
+        await expect(preview.locator('article').getByRole('heading', { name: pageC, exact: true })).toBeVisible();
+        expect(await late.finish()).toBe(failure ? 503 : 200);
+        await evidence(page, info, failure ? 'late-B-failure' : 'late-B-success');
+        await expect(preview.locator('article').getByRole('heading', { name: pageC, exact: true })).toBeVisible();
+        await expect(page.getByTestId('storage-status')).toHaveCount(0);
+        expect(writes).toBe(0);
+        await editPreview.press('Enter');
+        await expect(strip.getByRole('button', { name: pageC, exact: true })).toHaveAttribute('aria-current', 'page');
+        await edit(page, 'Сохраняется только страница C');
+        const response = page.waitForResponse(r => r.url().endsWith('/commands/save-web-page-v1'));
+        await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+        const committed = (await (await response).json()).result.receipt;
+        expect(committed.document.documentId).toBe(ids[pageC]);
+        expect(writes).toBe(1);
+        await strip.getByRole('button', { name: pageA, exact: true }).click();
+        await page.getByRole('navigation', { name: 'Слои страницы' }).getByRole('button', { name: 'Hero', exact: true }).press('Enter');
+        await expect(page.getByLabel(/^Заголовок/)).toHaveValue('Применённый заголовок A');
+        await expect(page.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст A · 😀');
+      } finally { late.release(); }
+    } finally { await cleanup(children); }
+  });
+}
+
+test('navigation race: A → B → C accepts responses in reverse order', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids, strip } = await navigationSite(page, server);
+    const slowB = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await slowB.dispatched;
+      const slowC = await holdNavigationRead(page, ids[pageC]);
+      try {
+        await strip.getByRole('button', { name: pageC, exact: true }).click();
+        await slowC.dispatched;
+        expect(await slowC.finish()).toBe(200);
+        await expect(strip.getByRole('button', { name: pageC, exact: true })).toHaveAttribute('aria-current', 'page');
+        const savedStatus = await page.getByTestId('storage-status').textContent();
+        expect(await slowB.finish()).toBe(200);
+        await expect(strip.getByRole('button', { name: pageC, exact: true })).toHaveAttribute('aria-current', 'page');
+        await expect(page.getByTestId('storage-status')).toHaveText(savedStatus!);
+      } finally { slowC.release(); }
+    } finally { slowB.release(); }
+  } finally { await cleanup(children); }
+});
+
+test('navigation race: leaving for another project discards a pending page response', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids, docs, strip } = await navigationSite(page, server, true);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await page.getByRole('button', { name: 'К Workspace', exact: true }).click();
+      await docs.getByRole('button', { name: 'Другой проект', exact: true }).click();
+      await expect(page.getByRole('heading', { level: 1, name: 'Другой проект' })).toBeVisible();
+      expect(await late.finish()).toBe(200);
+      await expect(page.getByRole('heading', { level: 1, name: 'Другой проект' })).toBeVisible();
+      await expect(strip.getByRole('button', { name: pageB, exact: true })).toHaveCount(0);
+      await page.getByText('Подтверждённая ревизия', { exact: true }).click();
+      const ref = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+      expect(ref.documentId).toBe(ids.other);
+      expect(ref.revision.projectId).toBe(ids.otherProject);
+    } finally { late.release(); }
+  } finally { await cleanup(children); }
+});
+
+test('navigation race: a current expired session requires reauthorization before opening the page', async ({ page }) => {
+  const pilot = await expiredPilot();
+  try {
+    const { ids, strip } = await navigationSite(page, pilot.instance);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await pilot.expire();
+      expect(await late.finish()).toBe(401);
+      await expect(page.getByTestId('storage-status')).toContainText('Сессия недействительна');
+      await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await expect(strip.getByRole('button', { name: pageB, exact: true })).toHaveAttribute('aria-current', 'page');
+    } finally { late.release(); }
+  } finally { await pilot.close(); }
+});
+
+
+test('navigation race: changing the editor mode keeps the current document when B replies', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids, strip } = await navigationSite(page, server);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await page.getByRole('button', { name: 'Preview', exact: true }).click();
+      await expect(page.getByRole('region', { name: 'Preview WebPage' })).toBeVisible();
+      expect(await late.finish()).toBe(200);
+      await expect(page.getByRole('region', { name: 'Preview WebPage' })).toBeVisible();
+      await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+    } finally { late.release(); }
+  } finally { await cleanup(children); }
+});
+
+test('navigation race: an obsolete session failure cannot replace the result of reauthorization', async ({ page }) => {
+  const pilot = await expiredPilot();
+  try {
+    const { ids, strip } = await navigationSite(page, pilot.instance);
+    const late = await holdNavigationRead(page, ids[pageB]);
+    try {
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await late.dispatched;
+      await pilot.expire();
+      await page.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      expect(await late.finish()).toBe(401);
+      await expect(page.getByTestId('storage-status')).toHaveText('Открыта подтверждённая ревизия');
+      await expect(strip.getByRole('button', { name: pageA, exact: true })).toHaveAttribute('aria-current', 'page');
+      await strip.getByRole('button', { name: pageB, exact: true }).click();
+      await expect(strip.getByRole('button', { name: pageB, exact: true })).toHaveAttribute('aria-current', 'page');
+    } finally { late.release(); }
+  } finally { await pilot.close(); }
+});
