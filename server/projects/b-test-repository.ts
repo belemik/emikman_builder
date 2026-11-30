@@ -32,6 +32,8 @@ export const B_FINGERPRINT_PROFILE='zarya.p04.b.command.test/v1';
 const limits=Object.freeze({metadataBytes:32768,projects:32,revisions:128,intents:512,receiptWindowMs:60000});
 const boundary={scope:'B_TEST_ONLY',productionAuthority:'NOT_GRANTED',persistencePermission:'NOT_GRANTED',executionPermission:'NOT_GRANTED',trustedAdmission:'NOT_IMPLEMENTED'} as const;
 export type BResult=typeof boundary&({kind:'committed';receipt:BReceipt;operationId:string;operationStatus:'COMMITTED'}|
+ {kind:'operation-recovered';receipt:BReceipt;operationId:string;operationStatus:'COMMITTED'}|
+ {kind:'operation-rejected';operationId:string;operationStatus:'REJECTED';idempotencyKey:string;projectId:string|null}|
  {kind:'denied'|'invalid'|'unavailable'|'unknown-outcome'|'receipt-expired'}|{kind:'conflict';reason:'EXPECTED_REVISION_MISMATCH'|'IDEMPOTENCY_KEY_REUSED'}|
  {kind:'project';project:ProjectMetadataSnapshot;recoveryState:string}|{kind:'project-page';projects:readonly ProjectMetadataSnapshot[];nextCursor:null;recoveryState:string}|
  {kind:'site-manifest';projectRevision:ProjectRevisionReferenceDTO;site:PersistedSite|null;shell?:SiteShell}|
@@ -117,7 +119,7 @@ export class BTestRepository {
   if(replay)list.push({kind:'receipt',id:text(replay,'id'),projectId:project});return list;
  }
  private authorize(principal:unknown,op:BOperation,d:RequestRecord,replay?:BRow):string|null {const r=this.auth.authorize(principal,op,this.refs(op,d,replay),replay?'replay':'dispatch');return r.kind==='test-authorized'?r.accountId:null;}
- private committed(r:BRow,replayed:boolean):BResult {
+ private committed(r:BRow,replayed:boolean):Extract<BResult,{kind:'committed'}> {
   const revision=this.revisionRow(text(r,'account'),text(r,'project_id'),text(r,'revision_id'));if(!revision)throw Error('B_RECEIPT_REVISION');
   const op=r.operation;if(op!=='create-project'&&op!=='update-metadata'&&op!=='create-revision'&&op!=='restore-project'&&op!=='soft-delete-project'&&!isWebPageSave(op)&&op!==CREATE_WEB_PAGE_PROJECT&&op!==SITE_WRITE&&op!==SHELL_WRITE)throw Error('B_OPERATION');
   const status=this.database.prepare('SELECT * FROM operation_status WHERE op_id=? AND account=?').get(text(r,'op_id'),text(r,'account'));
@@ -160,8 +162,9 @@ export class BTestRepository {
   this.webPages?.verify();
   for(const r of this.database.prepare('SELECT * FROM receipts').all())this.committed(r,true);
  }
- execute(principal:unknown,candidate:object):BResult {return this.run(principal,candidate,false);}
- reconcile(principal:unknown,candidate:object):BResult {return this.run(principal,candidate,true);}
+ execute(principal:unknown,candidate:object):BResult {return this.run(principal,candidate,'command');}
+ reconcile(principal:unknown,candidate:object):BResult {return this.run(principal,candidate,'reconcile');}
+ recoverOperation(principal:unknown,candidate:object):BResult {return this.run(principal,candidate,'recover');}
  private observeSqliteContention(error:unknown):void {
   if (!this.options.onSqliteContention || !(error instanceof Error) || !('errcode' in error) || typeof error.errcode !== 'number') return;
   const primaryCode = error.errcode & 0xff;
@@ -170,24 +173,30 @@ export class BTestRepository {
    if (primaryCode === 6) this.options.onSqliteContention('SQLITE_LOCKED');
   } catch {/* An observer cannot change fencing or the repository outcome. */}
  }
- private run(principal:unknown,handle:object,statusOnly:boolean):BResult {try{return this.ledger.exclusive(()=>this.runOwned(principal,handle,statusOnly));}catch(error){this.observeSqliteContention(error);return fail('unavailable');}}
- private runOwned(principal:unknown,handle:object,statusOnly:boolean):BResult {
+ private run(principal:unknown,handle:object,mode:'command'|'reconcile'|'recover'):BResult {try{return this.ledger.exclusive(()=>this.runOwned(principal,handle,mode));}catch(error){this.observeSqliteContention(error);return fail('unavailable');}}
+ private runOwned(principal:unknown,handle:object,mode:'command'|'reconcile'|'recover'):BResult {
+  const statusOnly=mode!=='command';
   const snap=this.webPages?inspectWebPageRepositoryCandidate(handle):inspectTestCandidate(handle);if(!snap)return fail('invalid');const d=snap.data,op=snap.operation;
   if(isWebPageOperation(op)&&!this.webPages)return fail('invalid');
   if(op===SAVE_COMPONENT_PAGE&&this.options.webPageProfile!=='site-components-v1')return fail('invalid');
   if(isWebPageWorkspaceOperation(op)&&this.options.webPageProfile!=='workspace-v1'&&!isSiteProfile(this.options.webPageProfile))return fail('invalid');
   if((op===SITE_READ||op===SITE_WRITE||op===SHELL_WRITE)&&!isSiteProfile(this.options.webPageProfile))return fail('invalid');
+  if(mode==='recover'&&(!(this.options.webPageProfile==='workspace-v1'||isSiteProfile(this.options.webPageProfile))||!hasWebStudioReceiptDeadline(op)))return fail('invalid');
   let account:string|null=null,scope='',key='',fp='',opId='';
   try {
    account=this.authorize(principal,op,d);if(!account)return fail('denied');
    scope=accountScoped(op)?'':str(d.projectId);
    const read=['read-project','list-projects','list-revisions','read-revision',READ_WEB_PAGE,LIST_WEB_PAGE_DOCUMENTS,SITE_READ].includes(op);
    if(read)return statusOnly?fail('invalid'):this.ledger.locked(()=>this.read(principal,account!,op,d));
-   key=str(d.idempotencyKey);fp=fingerprint(account,op,scope,d,snap.decoderProfile);this.fault?.('after-snapshot');
+   key=str(d.idempotencyKey);fp=fingerprint(account,op,scope,d,snap.decoderProfile);
+   if(mode!=='recover')this.fault?.('after-snapshot');
    const early=this.ledger.locked<BResult|null>(()=>{
     if(!this.current())return fail('unknown-outcome');if(this.authorize(principal,op,d)!==account)return fail('denied');
     const intent=this.ledger.find(account!,scope,op,key);
-    if(intent){if(intent.fingerprint!==fp)return conflict('IDEMPOTENCY_KEY_REUSED');return this.replay(principal,op,d,intent,statusOnly);}
+    if(intent){
+     if(intent.fingerprint!==fp)return conflict('IDEMPOTENCY_KEY_REUSED');
+     return mode==='recover'?this.recoverExpired(principal,op,d,intent):this.replay(principal,op,d,intent,statusOnly);
+    }
     if(statusOnly||text(this.ledger.meta(),'mode')!=='ACTIVE')return fail('unknown-outcome');
     const n=this.ledger.database.prepare('SELECT count(*) n FROM intents WHERE account=?').get(account!)?.n;if(typeof n!=='number'||n>=limits.intents)throw Error('B_INTENT_BUDGET');
     opId='bop_'+randomUUID();this.ledger.database.prepare("INSERT INTO intents VALUES(?,?,?,?,?,?,?,?,'PREPARED',NULL)").run(account!,scope,op,key,fp,opId,number(this.ledger.meta(),'generation'),time(this.clock)+limits.receiptWindowMs);return null;
@@ -207,6 +216,22 @@ export class BTestRepository {
     }catch(e){if(!committed)try{this.database.exec('ROLLBACK');}catch{}throw e;}
    });this.fault?.('after-ledger-commit');return result;
   }catch(error){this.observeSqliteContention(error);if(opId)try{this.ledger.locked(()=>{if(!this.consistentLedger())this.ledger.database.exec("UPDATE meta SET mode='FENCED'");});}catch{}return opId?fail('unknown-outcome'):fail('unavailable');}
+ }
+ // The ledger intent and the atomic Main receipt/status/audit bind this result
+ // to the original command even when the normal receipt delivery window is over.
+ private recoverExpired(principal:unknown,op:BOperation,d:RequestRecord,intent:BRow):BResult {
+  if(text(this.ledger.meta(),'mode')!=='ACTIVE'||time(this.clock)<number(intent,'expires_ms'))return fail('unknown-outcome');
+  const operationId=text(intent,'op_id');
+  const receipt=this.database.prepare('SELECT * FROM receipts WHERE op_id=?').get(operationId);
+  if(intent.state==='REJECTED'){
+   if(receipt)throw Error('B_REJECTED_COMMIT');
+   return {...boundary,kind:'operation-rejected',operationId,operationStatus:'REJECTED',
+    idempotencyKey:text(intent,'key'),projectId:text(intent,'scope')||null};
+  }
+  if(!receipt)return fail('unknown-outcome');
+  if(!this.agree(intent,receipt))throw Error('B_RECOVERY_LINK');
+  if(this.authorize(principal,op,d,receipt)!==intent.account)return fail('denied');
+  return {...this.committed(receipt,true),kind:'operation-recovered'};
  }
  private replay(principal:unknown,op:BOperation,d:RequestRecord,i:BRow,statusOnly:boolean):BResult {
   if(text(this.ledger.meta(),'mode')!=='ACTIVE')return fail('unknown-outcome');

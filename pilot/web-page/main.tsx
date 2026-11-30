@@ -24,8 +24,8 @@ import '../../src/web-page/web-page.css';
 import './pilot.css';
 import {
   addPage, confirmSave, confirmShellSave, confirmSiteSave, createProject, dispatch, listDocuments, loginWithPassword, logoutSession, readSite, saveSite,
-  openPage, parseLocator, readPage, sameContext, savePage, saveShell,
-  type BrowserSession, type Command, type Confirmed, type Locator,
+  openPage, parseLocator, readPage, recoverOperation, sameContext, savePage, saveShell,
+  type BrowserSession, type Command, type Confirmed, type Locator, type OperationProof,
 } from './client';
 
 type DocumentList = { kind: 'idle' | 'loading' | 'error' } |
@@ -42,7 +42,7 @@ const eventPage = event as WebPageV01;
 const isEdited = (doc: OpenDocument) => doc.draft !== null || JSON.stringify(doc.accepted) !== doc.savedPayload;
 
 type DocumentStatus = 'opened' | 'idle' | 'saved' | 'invalid' | 'conflict' | 'write-rejected' | 'site-capacity' | 'denied';
-type ReceiptRecovery = { kind: 'writing' | 'unknown'; command: Command } | { kind: 'expired' };
+type ReceiptRecovery = { kind: 'writing' | 'unknown' | 'expired'; command: Command };
 type DisplayStatus = DocumentStatus | 'dirty' | 'busy' | 'unknown' | 'auth-required' | 'receipt-expired';
 const labels: Record<DisplayStatus, string> = {
   opened: 'Открыта подтверждённая ревизия', idle: 'Синтетический режим', dirty: 'Изменено', busy: 'Выполняется запрос…',
@@ -52,7 +52,7 @@ const labels: Record<DisplayStatus, string> = {
   unknown: 'Исход сохранения неизвестен. Проверьте исходный receipt.',
   denied: 'Не удалось открыть указанную ревизию.',
   'auth-required': 'Сессия недействительна. Введите пароль, затем повторите действие.',
-  'receipt-expired': 'Срок проверки receipt истёк. Исход операции не подтверждён. Актуальную версию можно открыть из «Моих документов».',
+  'receipt-expired': 'Срок проверки receipt истёк. Исход операции не подтверждён. Операцию можно сверить в «Моих документах».',
 };
 
 type AccessFeedback = { message: string; invalidPassword?: true };
@@ -306,6 +306,18 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   const receiptExpired = receiptRecovery?.kind === 'expired';
   const writingReceipt = receiptRecovery?.kind === 'writing';
   const pending = receiptRecovery && receiptRecovery.kind !== 'expired' ? receiptRecovery.command : null;
+  const [operationProof, setOperationProof] = useState<OperationProof | null>(null);
+  const [checkingRecovery, setCheckingRecovery] = useState(false);
+  const [recoveryError, setRecoveryError] = useState(false);
+  const proofButton = useRef<HTMLButtonElement>(null);
+  const proofStatus = useRef<HTMLParagraphElement>(null);
+  const focusProofStatus = useRef(false);
+  useLayoutEffect(() => {
+    if (operationProof && focusProofStatus.current) {
+      proofStatus.current?.focus();
+      focusProofStatus.current = false;
+    }
+  }, [operationProof]);
   const [lastWrite, setLastWrite] = useState<Command['op']>();
   const [recovered, setRecovered] = useState(false);
   const [reauth, setReauth] = useState<'idle' | 'checking' | 'accepted' | 'denied'>('idle');
@@ -334,11 +346,11 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   }
 
   useEffect(() => {
-    if (!hasDrafts && !siteDraft && !shellDraft && !pending && receiptDrafts.length === 0) return;
+    if (!hasDrafts && !siteDraft && !shellDraft && !receiptRecovery && receiptDrafts.length === 0) return;
     const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [hasDrafts, siteDraft, shellDraft, pending, receiptDrafts]);
+  }, [hasDrafts, siteDraft, shellDraft, receiptRecovery, receiptDrafts]);
 
   const siteVisible = siteView !== 'editor';
   const shouldReadSite = siteVisible || projectRevision?.integrity.byteDomain === SITE_PROJECT_PROFILE;
@@ -435,6 +447,8 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     const sentShell = reconcile ? submittedShellDraft : shellDraft;
     if (command.op === SHELL_WRITE && !reconcile) setSubmittedShellDraft(sentShell);
     setReceiptRecovery({ kind: 'writing', command });
+    setOperationProof(null);
+    setRecoveryError(false);
     setLastWrite(command.op);
     setRecovered(false);
     try {
@@ -450,7 +464,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         return;
       }
       if (response.kind === 'receipt-expired') {
-        setReceiptRecovery({ kind: 'expired' });
+        setReceiptRecovery({ kind: 'expired', command });
         return;
       }
       if (response.kind === 'not-admitted') {
@@ -522,6 +536,30 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     }
   }
 
+  async function verifyExpiredOperation() {
+    if (receiptRecovery?.kind !== 'expired' || projectRevision || writing.current || pageRead.current !== null
+      || needsReauth || reauth === 'checking' || signingOut) return;
+    writing.current = true;
+    setCheckingRecovery(true);
+    setRecoveryError(false);
+    try {
+      const proof = await recoverOperation(token, receiptRecovery.command);
+      if (proof === 'session-expired') {
+        setNeedsReauth(true);
+        return;
+      }
+      focusProofStatus.current = document.activeElement === proofButton.current;
+      setOperationProof(proof);
+      setReceiptRecovery(null);
+      void refreshDocuments(token);
+    } catch {
+      setRecoveryError(true);
+    } finally {
+      writing.current = false;
+      setCheckingRecovery(false);
+    }
+  }
+
   async function refreshDocuments(currentToken: string) {
     const request = ++listRequest.current;
     setDocumentList({ kind: 'loading' });
@@ -557,11 +595,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
         throw Error('C_WEB_LIST_REVISION');
       }
       showDocument(result.confirmed, result.page);
-      if (!projectRevision) {
-        // A Workspace read has verified the owner and the requested revision.
-        setProjectRevision(result.confirmed.revision);
-        setReceiptRecovery(null);
-      }
+      if (!projectRevision) setProjectRevision(result.confirmed.revision);
       setEditorPreviewTarget(inEditorPreview ? result.confirmed.documentId : undefined);
       setSiteView(view);
       setRecovered(false);
@@ -642,7 +676,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     cancelPageRead();
     setLeaving(null);
     if (confirmed) setLocatorText(JSON.stringify({ revision: confirmed.revision, documentId: confirmed.documentId }));
-    // Keep the expired operation blocked until Workspace opens a verified revision.
+    // Only an explicit proof of the original operation can release an expired write.
     setReceiptRecovery(previous => previous?.kind === 'expired' ? previous : null);
     setLastWrite(undefined); setOpened(new Map()); setActiveId(undefined); setProjectRevision(undefined);
     setSiteView('editor'); setSiteDraft(null); setSubmittedSiteDraft(null); setSiteRead(undefined);
@@ -652,7 +686,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   }
 
   async function signOut() {
-    if (signingOut || writingReceipt || reauth === 'checking') return;
+    if (signingOut || writing.current || reauth === 'checking') return;
     cancelPageRead();
     setSigningOut(true);
     setLogoutError(false);
@@ -666,7 +700,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   }
 
   const logout = <button className="z-button" type="button"
-    disabled={signingOut || writingReceipt || reauth === 'checking'} onClick={() => {
+    disabled={signingOut || writingReceipt || checkingRecovery || reauth === 'checking'} onClick={() => {
       cancelPageRead();
       setLogoutError(false);
       setLeaving('logout');
@@ -677,7 +711,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     dismissLabel="Вернуться к редактированию" returnFocusSelector=".live-site h1, .ze-identity h1, .zs-live-workspace h1">
     <div className="z-modal-body live-leave">
       {!leavingWorkspace && <ExpiredReceiptDrafts drafts={receiptDrafts} />}
-      {pending && <p>Исход сохранения останется неизвестным. После выхода сверить этот receipt из вкладки будет невозможно.</p>}
+      {receiptRecovery && <p>Исход сохранения останется неизвестным. После выхода сверить исходную операцию из вкладки будет невозможно.</p>}
       {hasDrafts && <>
         <p>{draftLifetime} После выхода несохранённые правки будут потеряны.</p>
         <ul aria-label="Изменённые страницы">{edits.map(edit => <li key={edit.documentId}>
@@ -690,7 +724,7 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
       {logoutError && <p role="alert">Не удалось подтвердить выход. Повторите попытку.</p>}
       <button type="button" className="z-button" disabled={signingOut}
         onClick={leavingWorkspace ? leaveWorkspace : () => { void signOut(); }}>
-        {hasDrafts || siteDraft || shellDraft ? 'Выйти и удалить черновики' : pending ? 'Выйти без проверки receipt' : 'Подтвердить выход'}
+        {hasDrafts || siteDraft || shellDraft ? 'Выйти и удалить черновики' : receiptRecovery ? 'Выйти без проверки receipt' : 'Подтвердить выход'}
       </button>
     </div>
   </Modal>;
@@ -731,14 +765,14 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
   const reauthorization = <details>
     <summary>Повторная авторизация</summary>
     <DevPasswordForm action="Обновить сессию" busy={reauth === 'checking'}
-      disabled={writingReceipt || signingOut} error={reauth === 'denied' ? reauthError : ''}
+      disabled={writingReceipt || checkingRecovery || signingOut} error={reauth === 'denied' ? reauthError : ''}
       onSubmit={replaceSession} onChange={() => { if (reauth === 'denied') setReauth('idle'); }} />
     <p aria-live="polite">{reauth === 'accepted' ? confirmed ? 'Сессия обновлена для владельца этой ревизии.' : 'Сессия Workspace обновлена.' : ''}</p>
   </details>;
   const authNotice = needsReauth && display !== 'auth-required' && <p role="status">Сессия недействительна. Введите пароль в разделе «Повторная авторизация».</p>;
   const recoveryButton = receiptExpired && confirmed && <button type="button" className="z-button"
     disabled={needsReauth || reauth === 'checking' || signingOut} onClick={recoverWorkspace}>К моим документам</button>;
-  const locked = signingOut || Boolean(pending) || needsReauth || reauth === 'checking';
+  const locked = signingOut || checkingRecovery || Boolean(pending) || needsReauth || reauth === 'checking';
   const reconciliation = pending && receiptRecovery?.kind === 'unknown'
     ? <button type="button" className="z-button" disabled={reauth === 'checking' || needsReauth} onClick={() => void write(pending, true)}>Проверить receipt</button> : null;
   if (!token) return <StudioDocumentWorkspace>
@@ -751,6 +785,15 @@ function Pilot({ onSignedOut }: { onSignedOut: () => void }) {
     {message}{authNotice}{reconciliation}{logout}
   </div>}>
     {reauthorization}
+    {receiptExpired && <button type="button" className="z-button" ref={proofButton}
+      aria-disabled={locked || readingPage} onClick={() => void verifyExpiredOperation()}>Сверить исходную операцию</button>}
+    {(receiptExpired || operationProof) && <p role="status" tabIndex={-1} ref={proofStatus} className="z-preserve">
+      {operationProof?.kind === 'committed' ? <>Исходная операция подтверждена. Проект <code>{operationProof.revision.projectId}</code>, ревизия <code>{operationProof.revision.id}</code>
+        {operationProof.documentId && <>, документ <code>{operationProof.documentId}</code></>}.</>
+        : operationProof?.kind === 'rejected' ? 'Подтверждено: исходная операция отклонена. Записи не было.'
+        : checkingRecovery ? 'Сверяем исходную операцию…'
+        : recoveryError ? 'Не удалось подтвердить исходную операцию. Повторите сверку.' : null}
+    </p>}
     <ExpiredReceiptDrafts drafts={receiptDrafts} />
     <section className="zs-work live-documents" aria-label="Мои документы" aria-busy={documentList.kind === 'loading'}>
       <header><h2>Проекты</h2>

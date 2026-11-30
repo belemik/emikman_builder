@@ -109,6 +109,45 @@ test('Workspace expiry describes only the matching status window and never reuse
   assert.equal(e.repo.reconcile(e.principal, c).kind, 'unknown-outcome');
 });
 
+test('Expired operation recovery proves the original atomic Create after reopening without changing Main or the ledger', t => {
+  const e = fixture(t, stage => { if (stage === 'after-main-commit') throw Error('TEST_LOST'); });
+  const c = create('lost-operation-recovery');
+  assert.equal(e.repo.execute(e.principal, c).kind, 'unknown-outcome');
+  assert.deepEqual(counts(e.repo), Array(8).fill(1));
+  e.close();
+
+  const reopened = environment({ ...e.paths, webPageProfile: 'workspace-v1' });
+  try {
+    const intent = reopened.ledger.database.prepare('SELECT * FROM intents').get();
+    assert.equal(intent?.state, 'PREPARED');
+    assert.equal(reopened.repo.recoverOperation(reopened.principal, c).kind, 'unknown-outcome');
+    reopened.advance(65_000);
+    assert.equal(reopened.repo.reconcile(reopened.principal, c).kind, 'receipt-expired');
+    assert.equal(reopened.repo.recoverOperation(reopened.other, c).kind, 'unknown-outcome');
+    assert.equal(reopened.repo.recoverOperation(reopened.principal, create('never-issued')).kind, 'unknown-outcome');
+    const changed = command(CREATE_WEB_PAGE_PROJECT, {
+      dtoVersion: WEB_PAGE_WORKSPACE_COMMAND_VERSION, idempotencyKey: 'lost-operation-recovery', payload: event.trim(),
+    });
+    assert.equal(reopened.repo.recoverOperation(reopened.principal, changed).kind, 'conflict');
+    const proof = reopened.repo.recoverOperation(reopened.principal, c);
+    assert.equal(proof.kind, 'operation-recovered');
+    assert.equal(proof.operationId, intent.op_id);
+    assert.equal(proof.receipt.operation, CREATE_WEB_PAGE_PROJECT);
+    const visible = reopened.repo.execute(reopened.principal, list());
+    assert.equal(visible.kind, 'web-page-list');
+    assert.equal(visible.documents.length, 1);
+    assert.deepEqual(proof.receipt.revision, visible.documents[0].revision);
+    assert.equal(proof.receipt.document.documentId, visible.documents[0].documentId);
+    assert.equal(proof.receipt.document.revisionId, visible.documents[0].revisionId);
+    assert.deepEqual(reopened.repo.recoverOperation(reopened.principal, c), proof);
+
+    reopened.revoke();
+    assert.equal(reopened.repo.recoverOperation(reopened.principal, c).kind, 'denied');
+    assert.deepEqual(counts(reopened.repo), Array(8).fill(1));
+    assert.deepEqual(reopened.ledger.database.prepare('SELECT * FROM intents').all(), [intent]);
+  } finally { reopened.close(); }
+});
+
 test('Workspace discovery is capped and remains owner-scoped across multiple confirmed heads', t => {
   const e = fixture(t);
   let r = receipt(e.repo.execute(e.principal, create('first')));
