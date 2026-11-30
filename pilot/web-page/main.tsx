@@ -31,7 +31,12 @@ import {
   type BrowserSession, type Command, type Confirmed, type Locator, type OperationProof,
 } from './client';
 
-type DocumentList = ProjectLibrarySource;
+type DocumentList = ProjectLibrarySource | { kind: 'cancelled' };
+
+function confirmedDocumentList(list: { documents: readonly WebPageDocumentSummary[]; truncated: boolean }, projectId?: string): DocumentList {
+  return { kind: 'ready', truncated: list.truncated,
+    documents: projectId ? list.documents.filter(doc => doc.revision.projectId === projectId) : list.documents };
+}
 type LibraryDestination = { kind: 'open'; doc: WebPageDocumentSummary } | { kind: 'create'; payload: string };
 const unifiedEnabled = document.documentElement.dataset.unifiedWorkspace === 'enabled';
 const libraryEnabled = !unifiedEnabled && document.documentElement.dataset.projectLibrary === 'enabled';
@@ -258,7 +263,11 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState(false);
   const [status, setStatus] = useState<DocumentStatus>('idle');
-  const [documentList, setDocumentList] = useState<DocumentList>(()=>managed?.list??{ kind: 'idle' });
+  const managedProjectId = managed?.target.locator.revision.projectId;
+  const managedVisible = managed?.visible;
+  const [documentList, setDocumentList] = useState<DocumentList>(() =>
+    managed?.list.kind === 'ready' ? confirmedDocumentList(managed.list, managedProjectId) : { kind: 'idle' });
+  const [listRetryRequested, setListRetryRequested] = useState(false);
   const [libraryReceipt, setLibraryReceipt]=useState<LibraryReceipt>();
   const referenceId=useId();
   const [workspaceOpen, setWorkspaceOpen] = useState(true);
@@ -354,6 +363,13 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const receiptDrafts = managed?.receiptDrafts ?? localReceiptDrafts;
   const writing = useRef(false);
   const listRequest = useRef(0);
+  // A managed Studio can stay mounted while parked. Invalidate reads from the
+  // previous visibility/lease before a late fulfillment can update its snapshot.
+  useLayoutEffect(() => {
+    if (managedVisible === undefined) return;
+    setDocumentList(previous => previous.kind === 'loading' ? { kind: 'cancelled' } : previous);
+    return () => { ++listRequest.current; };
+  }, [managedVisible, token]);
   const pageRead = useRef<symbol | null>(null);
   const [readingPage, setReadingPage] = useState(false);
   const cancelPageRead = useCallback(() => {
@@ -411,10 +427,9 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       return { kind: 'ready', documents: next, truncated: previous.truncated };
     });
     setProjectRevision(revision);
+    // A write during list recovery needs a new list after the confirmed commit.
+    if (managed && documentList.kind === 'loading') void refreshDocuments(token);
   }
-
-  useEffect(() => {
-  }, [token]);
 
   async function authorize(password: string) {
     if (loggingIn) return;
@@ -448,7 +463,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       setExpiredToken(undefined);
       setSiteRead(previous => previous?.kind === 'error' ? undefined : previous);
       setReauth('accepted');
-      if (!confirmed) void refreshDocuments(candidate.handle);
+      if (!confirmed && !managed) void refreshDocuments(candidate.handle);
     } catch (error) {
       if (candidate) await logoutSession(candidate.handle).catch(() => { /* Unused lease expires on the server. */ });
       setReauthError(candidate ? confirmed ? 'C_REAUTH_PIN' : 'C_REAUTH_WORKSPACE' : accessErrorCode(error));
@@ -609,10 +624,10 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
 
   async function refreshDocuments(currentToken: string, background = false) {
     const request = ++listRequest.current;
-    if (!background) setDocumentList({ kind: 'loading' });
+    if (!background || managed) setDocumentList({ kind: 'loading' });
     try {
       const list = await listDocuments(currentToken);
-      if (request === listRequest.current) setDocumentList({ kind: 'ready', ...list });
+      if (request === listRequest.current) setDocumentList(confirmedDocumentList(list, managedProjectId));
     } catch (error) {
       if (request !== listRequest.current) return;
       setDocumentList({ kind: 'error' });
@@ -878,16 +893,33 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     ? <button type="button" className="z-button" disabled={reauth === 'checking' || needsReauth} onClick={() => void write(pending, true)}>Проверить receipt</button> : null;
   const studioTarget=managed?.target;
   const studioReport=managed?.report;
+  useEffect(() => {
+    if (managedVisible && !needsReauth && documentList.kind !== 'ready') void refreshDocuments(token);
+    // A visibility or lease transition may retry once. An error in the current
+    // context is retried explicitly, without starting a loop.
+  }, [managedVisible, token]);
   useEffect(()=>{
-    if(!studioTarget || !managed?.visible || projectRevision || needsReauth || status === 'denied') return;
-    let current = true;
-    void (async()=>{
-      if(managed?.list.kind!=='ready') await refreshDocuments(token);
-      if (current) await reopen(studioTarget.locator,studioTarget.doc,studioTarget.view,false,true);
-    })();
-    return () => { current = false; };
-    // Retry an interrupted first open on resume, retaining the Studio’s original pin.
-  },[studioTarget, managed?.visible, token, projectRevision]);
+    if(!studioTarget || !managedVisible || projectRevision || needsReauth || status === 'denied') return;
+    // The document pin and the list are independent. A list failure must not
+    // prevent the editor from reading the original document.
+    void reopen(studioTarget.locator,studioTarget.doc,studioTarget.view,false,true);
+  },[studioTarget, managedVisible, token, projectRevision]);
+  const listUnavailable = Boolean(managed) && documentList.kind !== 'ready';
+  const listBusy = documentList.kind === 'loading';
+  const documentListFeedback = managed && (listUnavailable || listRetryRequested) && <>
+    <p role={documentList.kind === 'error' ? 'alert' : 'status'}>
+      {documentList.kind === 'error' ? 'Не удалось загрузить список страниц этой Studio.'
+        : listBusy ? 'Загружаем список страниц этой Studio…'
+        : documentList.kind === 'ready' ? 'Список страниц этой Studio загружен.'
+        : 'Список страниц этой Studio ещё не подтверждён.'}
+    </p>
+    <button type="button" className="z-button" aria-disabled={locked || listBusy} onClick={() => {
+      if (locked || listBusy) return;
+      setListRetryRequested(true);
+      void refreshDocuments(token);
+    }}>Повторить чтение списка страниц</button>
+  </>;
+  const workspaceList = documentList.kind === 'cancelled' ? { kind: 'idle' as const } : documentList;
   const draftWork=Boolean(hasDrafts || siteDraft || shellDraft);
   useEffect(()=>{
     if(studioTarget && studioReport) studioReport(studioTarget.locator.revision.projectId,{
@@ -913,7 +945,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     ? <p className="live-status" data-state="saved" role="status">Проект создан.</p>
     : recovered ? message : display === 'opened' || display === 'dirty' || display === 'saved' ? null : message;
   if(unifiedEnabled && !managed) return <Library token={token} retryCreateTitle={createRefused ? lastCreateTitle.current : ''}
-    documents={documentList.kind==='ready'?documentList.documents:[]} listState={documentList.kind}
+    documents={documentList.kind==='ready'?documentList.documents:[]} listState={workspaceList.kind}
     truncated={documentList.kind==='ready'&&documentList.truncated}
     busy={locked} createBlocked={receiptExpired} refresh={()=>void refreshDocuments(token,true)}
     feedback={<>{libraryFeedback}{authNotice}{reconciliation}{needsReauth && reauthorization}{recoveryFeedback}<ExpiredReceiptDrafts drafts={receiptDrafts} />{leaveDialog}</>} create={createFromLibrary}
@@ -926,7 +958,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     {display === 'idle' ? <p role="status">Открываем страницу…</p> : message}{authNotice}{reauthorization}{status==='denied'&&<button type="button" className="z-button" disabled={locked || readingPage}
       onClick={()=>void reopen(managed.target.locator,managed.target.doc,managed.target.view,false,true)}>Повторить открытие</button>}
   </StudioDocumentWorkspace>;
-  const library = libraryEnabled && <ProjectLibrary source={documentList} groups={projects} preferences={libraryPreferences}
+  const library = libraryEnabled && <ProjectLibrary source={workspaceList} groups={projects} preferences={libraryPreferences}
     onPreferences={setLibraryPreferences} blocked={libraryBlocked} createBlocked={locked || receiptExpired} currentId={projectRevision?.projectId}
     currentTitle={active?.savedTitle} hasLocalWork={hasLocalWork} onOpen={doc => requestWorkspaceTransition({kind:'open',doc})}
     onResume={resumeStudio} onCloseProject={() => requestWorkspaceTransition()}
@@ -1027,7 +1059,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       <details className="live-guide"><summary aria-label="О названиях страниц и черновиках">О страницах</summary><p id={pageGuide}>Названия страниц берутся из сохранённых заголовков Hero. {draftLifetime}</p></details>
     </nav>
     <div className="live-save" data-state={display}>
-      {message}{authNotice}{reconciliation}{recoveryButton}{managed && recoveryFeedback}{logout}
+      {message}{authNotice}{reconciliation}{recoveryButton}{managed && recoveryFeedback}{documentListFeedback}{logout}
       <ExpiredReceiptDrafts drafts={receiptDrafts.filter(draft => draft.projectId === projectRevision?.projectId)} />
       {status === 'conflict' && <ConflictRecovery edits={edits} structure={siteDraft} shell={shellDraft} onBack={managed ? ()=>requestWorkspaceTransition() : back} />}
       {shellDraft && <p>Есть черновик общей оболочки.</p>}
@@ -1057,16 +1089,16 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     {libraryEnabled && workspaceOpen && library}
     <div className="live-studio-host" hidden={libraryEnabled && workspaceOpen}>
     {projectRevision && activeId && managed?.visible!==false && <SiteStudio selection={previewSelection} onSelect={setPreviewSelection} key={projectRevision.projectId} view={siteView} projectId={projectRevision.projectId}
-      documents={siteDocuments} complete={siteComplete} token={token} activeId={activeId}
+      documents={siteDocuments} complete={siteComplete} listUnavailable={listUnavailable} token={token} activeId={activeId}
       busy={writingReceipt || reauth === 'checking' || signingOut} editingLocked={locked}
       canAdd={canAdd} canSave={!writeBlocked} snapshot={confirmedSite?.snapshot ?? null} shell={shellDraft ?? persistedShell} shellDirty={shellDraft !== null}
       siteState={confirmedSite?.kind ?? 'loading'} draft={siteDraft}
-      feedback={<>{message}{authNotice}{reconciliation}{recoveryButton}{managed && recoveryFeedback}{reauthorization}{logout}
+      feedback={<>{message}{authNotice}{reconciliation}{recoveryButton}{managed && recoveryFeedback}{documentListFeedback}{reauthorization}{logout}
         {status === 'conflict' && <section className="live-conflict" aria-label="Восстановление после конфликта">
           <p>Проект был изменён в другой вкладке. Черновики остались здесь. Скопируйте их перед выходом, откройте актуальный проект и перенесите изменения.</p>
           {(siteDraft || shellDraft || hasDrafts) && <CopyProjectEdits edits={edits} structure={siteDraft} shell={shellDraft} />}
         </section>}</>}
-      onAdd={appendPage} onSave={manifest => void write(saveSite(projectRevision, manifest))}
+      onAdd={appendPage} onSave={manifest => { if (siteComplete) void write(saveSite(projectRevision, manifest)); }}
       onRetry={() => setSiteRead(undefined)}
       onView={changeSiteView} onWorkspace={back} onDraftChange={setSiteDraft} onPreviewNavigate={cancelPageRead}
       onEdit={doc => { if (!locked) void selectPage(doc, false, true); }} />}

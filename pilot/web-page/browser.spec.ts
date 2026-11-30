@@ -3510,3 +3510,214 @@ test('Studio retries a historical first open after refusal and discards the olde
     await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(ref);
   } finally { await cleanup(children); }
 });
+
+const studioListPath = '/commands/list-web-page-documents-v1';
+function listBarrier() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
+for (const lateStatus of [503, 200]) {
+  test('Studio document list ignores a parked read ending in ' + lateStatus, async ({page,browser},info)=>{
+    const children:Instance[]=[];
+    const started=listBarrier(), release=listBarrier(), delivered=listBarrier();
+    try {
+      const server=await start(children,adoptionFlags);
+      const setup=await browser.newPage();
+      await enter(setup,server);
+      await createAdopted(setup,'Архив маршрутов');
+      if(lateStatus===200) await createAdopted(setup,'Маршруты другого проекта');
+      await openAdopted(setup,'Архив маршрутов').click();
+      await expect(visibleStudio(setup).getByTestId('pilot-revision')).not.toBeEmpty();
+      const locator=await visibleStudio(setup).getByLabel('Ссылка на ревизию').inputValue();
+      const original=await visibleStudio(setup).getByTestId('pilot-revision').textContent();
+      await setup.close();
+      let reads=0, writes=0;
+      page.on('request',r=>{if(/\/commands\/(create|save|add)-/.test(r.url()))writes++;});
+      const refusal={status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_QUEUE',outcome:'UNKNOWN_OUTCOME'}};
+      await page.route('**'+studioListPath,async route=>{
+        const order=++reads;
+        if(order===1) return route.fulfill(refusal);
+        if(order===2){
+          const reply=await route.fetch({maxRetries:0});
+          expect(reply.status()).toBe(200);
+          started.release();
+          await release.ready;
+          if(lateStatus===503) await route.fulfill(refusal);
+          else {
+            const {scope,result}=await reply.json();
+            // A well-formed older response must not replace the confirmed list.
+            await route.fulfill({status:200,json:{scope,result:{...result,truncated:true}}});
+          }
+          delivered.release();
+          return;
+        }
+        return route.continue();
+      });
+      await enter(page,server);
+      const lib=libraryMain(page), studio=visibleStudio(page);
+      await expect(lib.getByRole('alert')).toContainText('Не удалось загрузить библиотеку');
+      await lib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Мои проекты',exact:true}).click();
+      await lib.getByText('Открыть историческую ревизию',{exact:true}).click();
+      await lib.getByLabel('Ссылка на ревизию').fill(locator);
+      await lib.getByRole('button',{name:'Открыть ревизию',exact:true}).press('Enter');
+      await started.ready;
+      await studio.getByRole('button',{name:/^(В библиотеку|К Workspace)$/}).press('Enter');
+      await expect(openAdopted(page,'Архив маршрутов')).toBeVisible();
+      await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).press('Enter');
+      await expect(studio.getByTestId('pilot-revision')).toHaveText(original!);
+      await edit(page,'Применённый черновик проверки');
+      await studio.getByLabel(/^Основной текст/).fill('Неприменённый черновик проверки');
+      const structure=studio.getByRole('button',{name:'Структура сайта',exact:true});
+      await structure.press('Enter');
+      const save=studio.getByRole('button',{name:'Сохранить структуру'});
+      await expect(save).toBeEnabled();
+      if(lateStatus===200){
+        await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+        await openAdopted(page,'Маршруты другого проекта').press('Enter');
+        await expect(studio.getByTestId('pilot-revision')).not.toHaveText(original!);
+        await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+        await studio.getByRole('button',{name:'Структура сайта',exact:true}).press('Enter');
+        await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Маршруты другого проекта');
+        await expect(save).toBeEnabled();
+      }
+      const delay=page.waitForResponse(r=>r.url().endsWith(studioListPath)&&r.status()===lateStatus);
+      release.release();
+      await delivered.ready;
+      await delay;
+      await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+      await expect(save).toBeEnabled();
+      if(lateStatus===200){
+        await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Маршруты другого проекта');
+        await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+        await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).press('Enter');
+        await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Архив маршрутов');
+        await expect(save).toBeEnabled();
+      }
+      const enabledBeforeReturn=await save.isEnabled();
+      await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+      await expect(openAdopted(page,'Архив маршрутов')).toBeVisible();
+      await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).press('Enter');
+      const enabledAfterReturn=await save.isEnabled();
+      writeFileSync(info.outputPath('document-list.json'),JSON.stringify({reads,writes,lateStatus,switchedProjectBeforeReply:lateStatus===200,enabledBeforeReturn,enabledAfterReturn},null,2));
+      await evidence(page,info,'document-list-'+lateStatus);
+      await expect(save).toBeEnabled();
+      await studio.getByRole('button',{name:'Вернуться в Editor'}).press('Enter');
+      await expect(studio.getByTestId('pilot-revision')).toHaveText(original!);
+      await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(locator);
+      await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый черновик проверки');
+      await expect(studio.getByLabel(/^Заголовок/)).toHaveValue('Применённый черновик проверки');
+      expect(writes).toBe(0);
+    } finally {release.release();await cleanup(children);}
+  });
+}
+
+test('Studio retries list errors without sharing drafts or relabelling a historical pin', async ({page,browser},info) => {
+  const children:Instance[]=[];
+  const retryStarted=listBarrier(), settleRetry=listBarrier();
+  try {
+    const server=await start(children,adoptionFlags);
+    const setup=await browser.newPage();
+    await enter(setup,server);
+    await createAdopted(setup,'Каталог проверки');
+    await createAdopted(setup,'Независимая Studio');
+    await openAdopted(setup,'Каталог проверки').click();
+    const builder=visibleStudio(setup);
+    await expect(builder.getByTestId('pilot-revision')).not.toBeEmpty();
+    const oldLocator=await builder.getByLabel('Ссылка на ревизию').inputValue();
+    await edit(setup,'Каталог · актуальная версия');
+    await builder.getByRole('button',{name:'Сохранить',exact:true}).press('Enter');
+    await expect(builder.getByTestId('storage-status')).toHaveText('Сохранено');
+    const currentLocator=await builder.getByLabel('Ссылка на ревизию').inputValue();
+    expect(currentLocator).not.toBe(oldLocator);
+    await setup.close();
+
+    let calls=0, writes=0;
+    const failures={status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_QUEUE',outcome:'UNKNOWN_OUTCOME'}};
+    page.on('request',r=>{if(/\/commands\/(create|save|add)-/.test(r.url()))writes++;});
+    await page.route('**'+studioListPath,async route=>{
+      const order=++calls;
+      if(order<=2) return route.fulfill(failures);
+      if(order===3){
+        retryStarted.release();
+        await settleRetry.ready;
+        return route.fulfill(failures);
+      }
+      return route.continue();
+    });
+    await enter(page,server);
+    const lib=libraryMain(page), studio=visibleStudio(page);
+    await expect(lib.getByRole('alert')).toContainText('Не удалось загрузить библиотеку');
+    await lib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Мои проекты',exact:true}).click();
+    async function openLocator(value:string) {
+      const field=lib.getByLabel('Ссылка на ревизию');
+      if(!await field.isVisible()) await lib.getByText('Открыть историческую ревизию',{exact:true}).click();
+      await field.fill(value);
+      await lib.getByRole('button',{name:'Открыть ревизию',exact:true}).press('Enter');
+      await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(value);
+    }
+    await openLocator(currentLocator);
+    await edit(page,'Локальный заголовок каталога');
+    await studio.getByLabel(/^Основной текст/).fill('Локальный текст каталога');
+    await studio.getByRole('button',{name:'Структура сайта',exact:true}).press('Enter');
+    const save=studio.getByRole('button',{name:'Сохранить структуру'});
+    const retry=studio.getByRole('button',{name:'Повторить чтение списка страниц'});
+    const message=studio.getByRole('alert').filter({hasText:'Не удалось загрузить список страниц этой Studio.'});
+    await expect(message).toBeVisible();
+    await expect(save).toBeDisabled();
+    await retry.press('Enter');
+    await retryStarted.ready;
+    await expect(studio.getByRole('status').filter({hasText:'Загружаем список страниц этой Studio'})).toBeVisible();
+    await expect(retry).toHaveAttribute('aria-disabled','true');
+    await expect(retry).toBeFocused();
+    await expect(save).toBeDisabled();
+    await evidence(page,info,'list-loading');
+    settleRetry.release();
+    await expect(message).toBeVisible();
+    await expect(save).toBeDisabled();
+    await expect(retry).toBeFocused();
+    await evidence(page,info,'list-error-retry-focused');
+    await page.keyboard.press('Enter');
+    await expect(studio.getByText('Список страниц этой Studio загружен.',{exact:true})).toBeVisible();
+    await expect(retry).toBeFocused();
+    await expect(save).toBeEnabled();
+    await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Каталог · актуальная версия');
+    await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveCount(1);
+    await evidence(page,info,'list-confirmed');
+
+    await studio.getByRole('button',{name:'Вернуться в Editor'}).press('Enter');
+    await expect(studio.getByLabel(/^Заголовок/)).toHaveValue('Локальный заголовок каталога');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Локальный текст каталога');
+    await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+    await openAdopted(page,'Независимая Studio').press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    await edit(page,'Черновик соседнего проекта');
+    await studio.getByRole('button',{name:'Структура сайта',exact:true}).press('Enter');
+    await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Независимая Studio');
+    await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveCount(1);
+
+    await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+    await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).press('Enter');
+    await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(currentLocator);
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Локальный текст каталога');
+    await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+    const historical=await browser.newPage();
+    await enter(historical,server);
+    await expect(openAdopted(historical,'Каталог · актуальная версия')).toBeVisible();
+    const pastLib=libraryMain(historical), pastStudio=visibleStudio(historical);
+    await pastLib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Мои проекты',exact:true}).press('Enter');
+    await pastLib.getByText('Открыть историческую ревизию',{exact:true}).click();
+    await pastLib.getByLabel('Ссылка на ревизию').fill(oldLocator);
+    await pastLib.getByRole('button',{name:'Открыть ревизию',exact:true}).press('Enter');
+    await expect(pastStudio.getByLabel('Ссылка на ревизию')).toHaveValue(oldLocator);
+    await pastStudio.getByRole('button',{name:'Структура сайта',exact:true}).press('Enter');
+    await expect(pastStudio.getByText(/Список подтверждённых страниц неполный/)).toBeVisible();
+    await expect(pastStudio.getByRole('button',{name:'Сохранить структуру'})).toBeDisabled();
+    await pastStudio.getByRole('button',{name:'Вернуться в Editor'}).press('Enter');
+    await expect(pastStudio.getByLabel('Ссылка на ревизию')).toHaveValue(oldLocator);
+    await historical.close();
+    expect(writes).toBe(0);
+    writeFileSync(info.outputPath('document-list-retry.json'),JSON.stringify({calls,writes,repeat503:true,saveAfterConfirmation:true,focusPreserved:true,isolatedDrafts:true,historicalPinPreserved:true},null,2));
+  } finally {settleRetry.release();await cleanup(children);}
+});
