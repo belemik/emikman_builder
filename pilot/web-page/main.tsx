@@ -5,7 +5,7 @@ import { Library, type LibraryReceipt, type StudioActivity, type StudioTarget } 
 import { ProjectLibrary, type LibraryPreferences, type ProjectLibrarySource } from './ProjectLibrary';
 import { defaultShell, ShellInspector, SiteShellPart } from './SiteShell';
 import { parseSiteShell, SHELL_WRITE, type SiteShell } from '../../src/projects/site-shell.dto';
-import { SiteStudio, type SiteEdits, type SiteView } from './SiteStudio';
+import { SiteStudio, type PreviewSelection, type SiteEdits, type SiteView } from './SiteStudio';
 import { SITE_PAGE_LIMIT, SITE_PROJECT_PROFILE, SITE_WRITE, type PersistedSite } from '../../src/projects/site-manifest.dto';
 import { Modal } from '../../src/workspace/Overlays';
 import { BrandMark, Glyph } from '../../src/studio/Controls';
@@ -368,7 +368,9 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     return () => { pageRead.current = null; };
   }, [token, projectRevision, siteView, needsReauth, managed?.visible, workspaceOpen]);
 
+  const [previewSelection, setPreviewSelection] = useState<PreviewSelection | null>(null);
   function changeSiteView(view: SiteView) {
+    if (view === 'site' && siteView !== 'site') setPreviewSelection(null);
     cancelPageRead();
     setSiteView(view);
   }
@@ -743,10 +745,12 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     leaveWorkspace(target);
   }
 
+  const lastCreateTitle = useRef('');
   function createFromLibrary(heading: string) {
     if (locked || receiptExpired) return false;
     const result = validateEditablePage(JSON.stringify({ ...eventPage, hero:{ ...eventPage.hero, heading } }));
     if (!result.valid || result.value.version !== '0.1') return false;
+    lastCreateTitle.current = heading;
     const payload=JSON.stringify(result.value);
     if (unifiedEnabled && !managed) void write(createProject(payload));
     else requestWorkspaceTransition({ kind:'create', payload });
@@ -849,6 +853,8 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   if (display === 'saved' && writingShell) statusText = 'Общая оболочка сохранена';
   if (shellHasNewerEdits) statusText = 'Черновик оболочки · предыдущая версия сохранена';
   if (writingShell && display === 'busy' && pending) statusText = 'Сохраняем общую оболочку…';
+  const createRefused = lastWrite === CREATE_WEB_PAGE_PROJECT && display === 'site-capacity';
+  if (createRefused) statusText = 'Очередь занята. Проект не создан. Откройте «Создать проект», чтобы повторить с прежним названием.';
   if (lastWrite && isWebPageSave(lastWrite) && display === 'site-capacity') statusText = 'Очередь занята. Правки этой страницы сохранены во вкладке. Нажмите «Сохранить» ещё раз.';
   if (writingShell && display === 'site-capacity') statusText = 'Очередь занята. Правки остались в этой вкладке. Нажмите «Сохранить Site Shell» ещё раз.';
   if (recovered && !readingPage && !needsReauth) {
@@ -873,13 +879,15 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const studioTarget=managed?.target;
   const studioReport=managed?.report;
   useEffect(()=>{
-    if(!studioTarget)return;
+    if(!studioTarget || !managed?.visible || projectRevision || needsReauth || status === 'denied') return;
+    let current = true;
     void (async()=>{
       if(managed?.list.kind!=='ready') await refreshDocuments(token);
-      await reopen(studioTarget.locator,studioTarget.doc,studioTarget.view,false,true);
+      if (current) await reopen(studioTarget.locator,studioTarget.doc,studioTarget.view,false,true);
     })();
-    // A mounted Studio keeps its initial pin. A refreshed listing cannot silently rebase it.
-  },[studioTarget]);
+    return () => { current = false; };
+    // Retry an interrupted first open on resume, retaining the Studio’s original pin.
+  },[studioTarget, managed?.visible, token, projectRevision]);
   const draftWork=Boolean(hasDrafts || siteDraft || shellDraft);
   useEffect(()=>{
     if(studioTarget && studioReport) studioReport(studioTarget.locator.revision.projectId,{
@@ -904,7 +912,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const libraryFeedback = display === 'saved' && lastWrite === CREATE_WEB_PAGE_PROJECT
     ? <p className="live-status" data-state="saved" role="status">Проект создан.</p>
     : recovered ? message : display === 'opened' || display === 'dirty' || display === 'saved' ? null : message;
-  if(unifiedEnabled && !managed) return <Library token={token}
+  if(unifiedEnabled && !managed) return <Library token={token} retryCreateTitle={createRefused ? lastCreateTitle.current : ''}
     documents={documentList.kind==='ready'?documentList.documents:[]} listState={documentList.kind}
     truncated={documentList.kind==='ready'&&documentList.truncated}
     busy={locked} createBlocked={receiptExpired} refresh={()=>void refreshDocuments(token,true)}
@@ -915,7 +923,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
         receiptDrafts, saveReceiptDraft:draft=>{setReceiptDrafts(previous=>[...previous,draft]);void refreshDocuments(token,true);}}}/>}/>;
   if(!active && managed) return <StudioDocumentWorkspace actions={<div className="zs-row">
     <button className="z-button" type="button" disabled={libraryBlocked} onClick={managed.back}>В библиотеку</button>{logout}</div>}>
-    {message}{authNotice}{reauthorization}{status==='denied'&&<button type="button" className="z-button" disabled={locked || readingPage}
+    {display === 'idle' ? <p role="status">Открываем страницу…</p> : message}{authNotice}{reauthorization}{status==='denied'&&<button type="button" className="z-button" disabled={locked || readingPage}
       onClick={()=>void reopen(managed.target.locator,managed.target.doc,managed.target.view,false,true)}>Повторить открытие</button>}
   </StudioDocumentWorkspace>;
   const library = libraryEnabled && <ProjectLibrary source={documentList} groups={projects} preferences={libraryPreferences}
@@ -1048,7 +1056,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   return <>
     {libraryEnabled && workspaceOpen && library}
     <div className="live-studio-host" hidden={libraryEnabled && workspaceOpen}>
-    {projectRevision && activeId && managed?.visible!==false && <SiteStudio key={projectRevision.projectId} view={siteView} projectId={projectRevision.projectId}
+    {projectRevision && activeId && managed?.visible!==false && <SiteStudio selection={previewSelection} onSelect={setPreviewSelection} key={projectRevision.projectId} view={siteView} projectId={projectRevision.projectId}
       documents={siteDocuments} complete={siteComplete} token={token} activeId={activeId}
       busy={writingReceipt || reauth === 'checking' || signingOut} editingLocked={locked}
       canAdd={canAdd} canSave={!writeBlocked} snapshot={confirmedSite?.snapshot ?? null} shell={shellDraft ?? persistedShell} shellDirty={shellDraft !== null}

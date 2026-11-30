@@ -32,6 +32,7 @@ export type StudioTarget = { locator:Locator; doc?:Doc; view:SiteView; title:str
 export type StudioActivity = { dirty:boolean; protectedWork:boolean; busy:boolean };
 export type LibraryReceipt = { revision:Confirmed['revision']; firstDocument?:string; date:number };
 type Props = {
+  retryCreateTitle: string;
   token:string; documents:readonly Doc[]; listState:'idle'|'loading'|'ready'|'error'; truncated:boolean;
   busy:boolean; createBlocked:boolean; refresh:()=>void; feedback:ReactNode; create:(name:string)=>boolean; signOut:()=>void;
   receipt?:LibraryReceipt;
@@ -39,7 +40,7 @@ type Props = {
     report:(id:string,activity:StudioActivity)=>void,acknowledge:(receipt:LibraryReceipt)=>void)=>ReactNode;
 };
 
-export function Library({token,documents,listState,truncated,busy,createBlocked,refresh,feedback,create,signOut,receipt,studio}:Props){
+export function Library({retryCreateTitle,token,documents,listState,truncated,busy,createBlocked,refresh,feedback,create,signOut,receipt,studio}:Props){
  const [section,S]=useState('Главная'),[drawer,D]=useState(false),[dialog,M]=useState(''),[menu,K]=useState(''),[name,N]=useState('');
  const [query,Q]=useState(''),[sort,T]=useState('name'),[filter,F]=useState('all'),[prefs,P]=useState(blank);
  const [brief,B]=useState(''),[sent,U]=useState<string[]>([]),[active,A]=useState(''),[tabs,H]=useState<Record<string,StudioTarget>>({});
@@ -162,11 +163,16 @@ export function Library({token,documents,listState,truncated,busy,createBlocked,
  <span className="lib-date">{prefs.modified[id]?.revision===doc.revision.id?'Запись подтверждена в этой вкладке · '+date(prefs.modified[id].date):'Дата изменения неизвестна'}</span></span></button>
  <div className="lib-more"><button className="lib-dots" aria-label={'Действия проекта '+title} aria-expanded={menu===id} onClick={e=>{menuTrigger.current=e.currentTarget;K(menu===id?'':id)}}>···</button>
  {menu===id&&<div className="lib-pop"><button onClick={()=>open(doc)}>Открыть в Studio</button><button onClick={()=>{N(title);M('rename:'+id);K('')}}>Назвать в библиотеке</button><button onClick={()=>star(id)}>{fav?'Убрать из избранного':'В избранное'}</button></div>}</div></article>})}</div>;
+ function openCreate() {
+   N(retryCreateTitle);
+   setCreateError(false);
+   M('create');
+ }
  const canCreate = !busy && !createBlocked;
  const isHome=section==='Главная', isLibrary=['Все проекты','Мои проекты','Избранное','Недавние'].includes(section);
  return <><div className="lib-frame" hidden={!!active}>
  <aside className="lib-side"><div className="lib-brand"><BrandMark/>ЗАРЯ</div><nav aria-label="Рабочее пространство">{navItems}</nav></aside>
- <main className="lib-main"><header className="lib-bar"><button className="lib-menu-btn z-button" aria-label="Открыть навигацию" onClick={()=>D(true)}><Glyph name="panel"/></button><span>Workspace <b>/</b> {section}</span><div><ThemeSelect/><button className="z-button z-primary" disabled={!canCreate} onClick={()=>{N('');setCreateError(false);M('create')}}><Glyph name="plus"/>Создать проект</button></div></header>
+ <main className="lib-main"><header className="lib-bar"><button className="lib-menu-btn z-button" aria-label="Открыть навигацию" onClick={()=>D(true)}><Glyph name="panel"/></button><span>Workspace <b>/</b> {section}</span><div><ThemeSelect/><button className="z-button z-primary" disabled={!canCreate} onClick={openCreate}><Glyph name="plus"/>Создать проект</button></div></header>
  <div className="lib-body"><h1 ref={focusHeading} tabIndex={-1}>{isHome?'С чего начнём?':section}</h1>
  {feedback}
  {Object.keys(tabs).length>0&&<section className="lib-open-studios" aria-labelledby={openStudiosTitle}>
@@ -195,7 +201,7 @@ export function Library({token,documents,listState,truncated,busy,createBlocked,
  <div className="lib-switch" role="group" aria-label="Вид библиотеки">{(['grid','list'] as const).map(v=><button key={v} aria-label={v==='grid'?'Сетка':'Список'} aria-pressed={prefs.view===v} onClick={()=>P(p=>({...p,view:v}))}><Glyph name={v}/></button>)}</div></div>}
  {(isHome||isLibrary)&&<>{listState==='loading'?<p role="status">Загружаем проекты…</p>:listState==='error'?<div role="alert">Не удалось загрузить библиотеку. <button onClick={refresh}>Повторить</button></div>:filtered.length?cards(isHome?filtered.slice(0,3):filtered):<div className="lib-empty"><Glyph name="folder"/><h2>{query||filter!=='all'?'Совпадений нет':section==='Избранное'?'Пока нет избранных проектов':section==='Недавние'?'Здесь будут открытые вами проекты':'Пока нет проектов'}</h2>
  <p>{query||filter!=='all'?'Измените запрос или сбросьте фильтры.':section==='Избранное'?'Добавьте проект через меню карточки.':section==='Недавние'?'Откройте проект из библиотеки.':'Начните с сайта со стартовой страницей.'}</p>
- <button className="z-button" disabled={!query && filter==='all' && section!=='Избранное' && section!=='Недавние' && !canCreate} onClick={()=>{if(query||filter!=='all'){Q('');F('all')}else if(section==='Избранное'||section==='Недавние')go('Все проекты');else{N('');setCreateError(false);M('create')}}}>{query||filter!=='all'?'Сбросить фильтры':section==='Избранное'||section==='Недавние'?'Все проекты':'Создать проект'}</button></div>}
+ <button className="z-button" disabled={!query && filter==='all' && section!=='Избранное' && section!=='Недавние' && !canCreate} onClick={()=>{if(query||filter!=='all'){Q('');F('all')}else if(section==='Избранное'||section==='Недавние')go('Все проекты');else openCreate()}}>{query||filter!=='all'?'Сбросить фильтры':section==='Избранное'||section==='Недавние'?'Все проекты':'Создать проект'}</button></div>}
  {truncated&&<p role="status">Показана часть документов. Поиск работает по загруженным страницам.</p>}</>}
  {concepts[section]&&<div className="lib-empty"><Glyph name="layers"/><h2>В планах</h2><p>{concepts[section]}</p><button className="z-button" onClick={()=>go('Все проекты')}>К проектам</button></div>}
  {section==='Дизайн-системы'&&<ComponentBoard/>}

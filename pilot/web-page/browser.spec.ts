@@ -2867,12 +2867,13 @@ async function openSitePreview(page: Page) {
   return preview;
 }
 
-async function holdNavigationRead(page: Page, documentId: string, failure = false) {
+async function holdNavigationRead(page: Page, documentId: string, failure = false, projectRevisionId?: string) {
   let release = () => {}, started = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
   const dispatched = new Promise<void>(resolve => { started = resolve; });
-  const matches = (request: { url(): string; postDataJSON(): { documentId?: string } }) =>
-    request.url().endsWith(navigationRead) && request.postDataJSON().documentId === documentId;
+  const matches = (request: { url(): string; postDataJSON(): { documentId?: string; revision?: {id:string} } }) =>
+    request.url().endsWith(navigationRead) && request.postDataJSON().documentId === documentId
+    && (!projectRevisionId || request.postDataJSON().revision?.id === projectRevisionId);
   const pattern = '**' + navigationRead;
   let intercepted = false;
   await page.route(pattern, async route => {
@@ -3356,3 +3357,156 @@ for (const authFirst of [false, true]) {
     } finally { await pilot.close(); }
   });
 }
+
+test('Studio resumes an interrupted first open and ignores the obsolete response', async ({page}) => {
+  const children: Instance[] = [];
+  try {
+    await enter(page, await start(children, adoptionFlags));
+    const saved = page.waitForResponse(r => r.url().endsWith('/commands/create-web-page-project-v1'));
+    await createAdopted(page,'Маршруты');
+    const receipt = (await (await saved).json()).result.receipt;
+    await createAdopted(page,'Альбом');
+    await openAdopted(page,'Альбом').click();
+    await edit(page,'Черновик альбома');
+    const studio = visibleStudio(page);
+    await studio.getByRole('button',{name:'К Workspace'}).click();
+    await expect(libraryMain(page).locator('.lib-mini')).toHaveCount(2);
+
+    const writes: string[] = [];
+    page.on('request', r => { if (/\/commands\/(create|add|save)-/.test(r.url())) writes.push(r.url()); });
+    const delayed = await holdNavigationRead(page,receipt.document.documentId,true);
+    await openAdopted(page,'Маршруты').click();
+    await delayed.dispatched;
+    await studio.getByRole('button',{name:'В библиотеку'}).click();
+    await libraryMain(page).getByRole('button',{name:'Продолжить проект Маршруты'}).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    await delayed.finish();
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    await expect(studio.getByRole('button',{name:'Повторить открытие'})).toHaveCount(0);
+    await studio.getByRole('button',{name:'К Workspace'}).click();
+    await openAdopted(page,'Альбом').click();
+    await expect(studio.getByRole('region',{name:'Canvas WebPage'})).toContainText('Черновик альбома');
+    expect(writes).toEqual([]);
+  } finally { await cleanup(children); }
+});
+
+test('Studio restores the pinned Preview route and document after repeated project switches', async ({page}) => {
+  const children: Instance[] = [];
+  try {
+    await enter(page, await start(children, adoptionFlags));
+    await createAdopted(page,'Атлас');
+    await createAdopted(page,'Музей');
+    await openAdopted(page,'Атлас').click();
+    const studio = visibleStudio(page);
+    const nav = studio.getByRole('navigation',{name:'Страницы проекта'});
+    const added = page.waitForResponse(r=>r.url().endsWith('/commands/add-web-page-document-v1'));
+    await nav.getByRole('button',{name:'Добавить страницу'}).click();
+    const target = (await (await added).json()).result.receipt.document;
+    await nav.getByRole('button',{name:'Структура сайта'}).click();
+    const row = studio.getByRole('listitem').filter({has:page.locator('input[value="Вторая страница события"]')});
+    await row.getByLabel('Slug').fill('routes');
+    await studio.getByRole('button',{name:'Сохранить структуру'}).click();
+    await expect(studio.getByTestId('storage-status')).toHaveText('Структура сохранена');
+    await studio.getByRole('button',{name:'Preview сайта',exact:true}).click();
+    const preview = studio.getByRole('region',{name:'Preview сайта'});
+    const pageLink = preview.getByRole('link',{name:pageB,exact:true}).first();
+    if (await pageLink.count()) await pageLink.click();
+    else await preview.getByLabel('Страница Preview').selectOption(target.documentId);
+    const heading = preview.locator('article').getByRole('heading',{name:pageB,exact:true});
+    await expect(heading).toBeVisible();
+    const writes: string[] = [];
+    page.on('request', r=>{ if (/\/commands\/(create|add|save)-/.test(r.url())) writes.push(r.url()); });
+    for (let i=0; i<2; i++) {
+      await studio.getByRole('button',{name:'К Workspace'}).click();
+      await openAdopted(page,'Музей').click();
+      if (i===0) await edit(page,'Черновик музея');
+      await expect(studio.getByRole('region',{name:'Canvas WebPage'})).toContainText('Черновик музея');
+      await studio.getByRole('button',{name:'К Workspace'}).click();
+      await libraryMain(page).getByRole('button',{name:'Продолжить проект Атлас'}).press('Enter');
+      await expect(heading).toBeVisible();
+      await expect(page).toHaveURL(/#\/routes$/);
+    }
+    await preview.getByRole('button',{name:'Редактировать эту страницу'}).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(target.revisionId);
+    expect(JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue()).documentId).toBe(target.documentId);
+    expect(writes).toEqual([]);
+  } finally { await cleanup(children); }
+});
+
+for (const refused of [true,false]) {
+  test('Workspace Create handles 503 '+(refused?'NOT_ADMITTED with retained title':'unknown with explicit reconciliation'), async ({page}) => {
+    const children: Instance[] = [];
+    try {
+      await enter(page, await start(children,adoptionFlags));
+      const library = libraryMain(page);
+      const create = library.getByRole('button',{name:'Создать проект',exact:true}).first();
+      const dialog = page.getByRole('dialog',{name:'Создать проект'});
+      const title = 'Мастерская реставрации';
+      let writes = 0;
+      const endpoint = '/commands/create-web-page-project-v1';
+      page.on('request', r=>{ if(r.url().endsWith(endpoint)) writes++; });
+      await page.route('**'+endpoint,async route=>{
+        if (!refused) expect((await route.fetch({maxRetries:0})).ok()).toBe(true);
+        await route.fulfill({status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_CAPACITY',outcome:refused?'NOT_ADMITTED':'UNKNOWN_OUTCOME'}});
+      },{times:1});
+      await create.click();
+      await dialog.getByLabel('Заголовок первой страницы').fill(title);
+      await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+      if (refused) {
+        await expect(library.getByTestId('storage-status')).toContainText('Проект не создан');
+        await create.press('Enter');
+        await expect(dialog.getByLabel('Заголовок первой страницы')).toHaveValue(title);
+        expect(writes).toBe(1);
+        await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+      } else {
+        await expect(create).toBeDisabled();
+        await library.getByRole('button',{name:'Проверить receipt'}).press('Enter');
+        await expect(create).toBeEnabled();
+      }
+      await expect(openAdopted(page,title)).toHaveCount(1);
+      expect(writes).toBe(refused?2:1);
+    } finally { await cleanup(children); }
+  });
+}
+
+test('Studio retries a historical first open after refusal and discards the older successful read', async ({page}) => {
+  const children: Instance[] = [];
+  try {
+    await enter(page,await start(children,adoptionFlags));
+    const creation = page.waitForResponse(r => r.url().endsWith('/commands/create-web-page-project-v1') && r.ok());
+    await createAdopted(page,'Атлас');
+    const revision = (await (await creation).json()).result.receipt.document.revisionId;
+    await openAdopted(page,'Атлас').click();
+    const studio = visibleStudio(page), lib = libraryMain(page);
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    const ref = await studio.getByLabel('Ссылка на ревизию').inputValue();
+    const documentId = JSON.parse(ref).documentId;
+    await edit(page,'Современный атлас');
+    await studio.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await expect(studio.getByTestId('storage-status')).toHaveText('Сохранено');
+    await studio.getByRole('button',{name:'Закрыть Studio проекта'}).click();
+    await expect(lib.locator('.lib-mini')).toHaveCount(1);
+    const late = await holdNavigationRead(page,documentId,false,JSON.parse(ref).revision.id);
+    await lib.getByText('Открыть историческую ревизию',{exact:true}).click();
+    await lib.getByLabel('Ссылка на ревизию').fill(ref);
+    await lib.getByRole('button',{name:'Открыть ревизию',exact:true}).click();
+    await late.dispatched;
+    await studio.getByRole('button',{name:'В библиотеку'}).click();
+    let refuse = true;
+    await page.route('**'+navigationRead, async route => {
+      if (refuse && late.matches(route.request())) {
+        refuse = false;
+        await route.fulfill({status:503});
+      } else await route.fallback();
+    });
+    await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).click();
+    const retry = studio.getByRole('button',{name:'Повторить открытие'});
+    await expect(retry).toBeEnabled();
+    await late.finish();
+    await expect(retry).toBeEnabled();
+    await expect(studio.getByTestId('pilot-revision')).toHaveCount(0);
+    await retry.press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(revision);
+    await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(ref);
+  } finally { await cleanup(children); }
+});
