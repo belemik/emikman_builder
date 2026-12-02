@@ -226,3 +226,29 @@ test('reconciliation evidence with another attempt or digest leaves the intended
       remaining: 4, states: 'UNKNOWN', anomalies: 1 });
   } finally { ledger.close(); }
 });
+
+test('budget snapshot quotes policy and only discloses the authorized operation hold and charge', t => {
+  const f = fixture(t);
+  const ledger = f.ledger(true);
+  f.fake(true).close();
+  const original = command();
+  const other = command('project-b', 'owner-b');
+  const quote = (reserveAvailable: boolean, heldUnits = 0) => ({ reserveUnits: policy.reserve, reserveAvailable, heldUnits });
+  try {
+    assert.deepEqual(ledger.snapshot(original), { status: { state: 'NONE' }, quote: quote(true) });
+    const attempt = admitted(ledger, original);
+    assert.ok(ledger.claim(attempt));
+    ledger.unknown(attempt);
+    assert.deepEqual(ledger.snapshot(original, original.operationId), { status: { state: 'UNKNOWN' }, quote: quote(false, 6) });
+    assert.deepEqual(ledger.snapshot(other, original.operationId), { status: { state: 'NONE' }, quote: quote(false) });
+    assert.ok(ledger.settle(attempt, { ...attempt, units: 0 }));
+    assert.deepEqual(ledger.snapshot(original), { status: { state: 'RELEASED', units: 0 }, quote: quote(true) });
+    const next = admitted(ledger, command());
+    assert.ok(ledger.claim(next));
+    assert.ok(ledger.settle(next, { ...next, units: 3 }));
+    assert.deepEqual(ledger.snapshot(original), { status: { state: 'SETTLED', units: 3 }, quote: quote(true) });
+    assert.deepEqual(ledger.snapshot(original, original.operationId), { status: { state: 'RELEASED', units: 0 }, quote: quote(true) });
+    report(t, f.dir, 'status quote and settled usage', { providerCalls: 0, reservations: 2, debits: 1, remaining: 7,
+      states: 'RELEASED,SETTLED' });
+  } finally { ledger.close(); }
+});

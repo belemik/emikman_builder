@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { HeadingBudgetStatus } from '../../src/projects/heading-proposal.dto';
+import type { HeadingBudgetSnapshot, HeadingBudgetStatus } from '../../src/projects/heading-proposal.dto';
 
 export type AttemptState = 'RESERVED' | 'DISPATCHING' | 'UNKNOWN' | 'SETTLED' | 'RELEASED';
 type Scope = { account: string; projectId: string };
@@ -89,8 +89,8 @@ export class UsageLedger {
 
   close() { this.db.close(); }
 
-  private transaction<T>(work: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
+  private transaction<T>(work: () => T, begin: 'BEGIN' | 'BEGIN IMMEDIATE' = 'BEGIN IMMEDIATE'): T {
+    this.db.exec(begin);
     try {
       const result = work();
       this.db.exec('COMMIT');
@@ -123,9 +123,7 @@ export class UsageLedger {
         if (previous.account !== command.account || previous.project !== command.projectId) return { kind: 'denied' };
         return { kind: previous.digest === command.digest ? 'status' : 'conflict' };
       }
-      if (this.db.prepare("SELECT 1 FROM attempts WHERE account=? AND project=? AND state IN ('RESERVED','DISPATCHING','UNKNOWN')")
-        .get(command.account, command.projectId)) return { kind: 'blocked' };
-      if (this.db.prepare('SELECT blocked FROM policy WHERE singleton=1').get()?.blocked !== 0) return { kind: 'blocked' };
+      if (this.scopePending(command) || this.blocked()) return { kind: 'blocked' };
       if (this.remaining() < this.policy.reserve) return { kind: 'limit' };
       const attempt = { attemptId: randomUUID(), digest: command.digest };
       this.db.prepare("INSERT INTO attempts VALUES(?,?,?,?,?,'RESERVED',?,NULL)")
@@ -189,14 +187,47 @@ export class UsageLedger {
     });
   }
 
-  status(scope: Scope, operationId?: string): HeadingBudgetStatus {
-    const row = (operationId
+  private scopedRow(scope: Scope, operationId?: string) {
+    return (operationId
       ? this.db.prepare('SELECT * FROM attempts WHERE account=? AND project=? AND operation_id=?').get(scope.account, scope.projectId, operationId)
       : this.db.prepare(`SELECT * FROM attempts WHERE account=? AND project=?
         ORDER BY (state IN ('RESERVED','DISPATCHING','UNKNOWN')) DESC, rowid DESC LIMIT 1`).get(scope.account, scope.projectId)) as Row | undefined;
-    if (!row) return { state: this.db.prepare('SELECT blocked FROM policy WHERE singleton=1').get()?.blocked === 1 ? 'BLOCKED' : 'NONE' };
+  }
+
+  private attemptStatus(row: Row | undefined, blocked: boolean): HeadingBudgetStatus {
+    if (!row) return { state: blocked ? 'BLOCKED' : 'NONE' };
     if (row.state === 'SETTLED' || row.state === 'RELEASED') return { state: row.state, units: row.charged! };
     return { state: 'UNKNOWN' };
+  }
+
+  private scopePending(scope: Scope): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM attempts WHERE account=? AND project=? AND state IN ('RESERVED','DISPATCHING','UNKNOWN')")
+      .get(scope.account, scope.projectId));
+  }
+
+  private blocked(): boolean {
+    return this.db.prepare('SELECT blocked FROM policy WHERE singleton=1').get()?.blocked !== 0;
+  }
+
+  status(scope: Scope, operationId?: string): HeadingBudgetStatus {
+    return this.attemptStatus(this.scopedRow(scope, operationId), this.blocked());
+  }
+
+  snapshot(scope: Scope, operationId?: string): HeadingBudgetSnapshot {
+    return this.transaction(() => {
+      const row = this.scopedRow(scope, operationId);
+      const blocked = this.blocked();
+      const status = this.attemptStatus(row, blocked);
+      return {
+        status,
+        quote: {
+          reserveUnits: this.policy.reserve,
+          // A quote reveals eligibility, not other projects' or accounts' share of the test balance.
+          reserveAvailable: !blocked && !this.scopePending(scope) && this.remaining() >= this.policy.reserve,
+          heldUnits: row && row.charged === null ? row.reserved : 0,
+        },
+      };
+    }, 'BEGIN');
   }
 
   recover(readUsage: (attempt: BudgetAttempt) => FakeUsage | undefined) {

@@ -15,6 +15,15 @@ export type HeadingBudgetStatus =
   | { readonly state: 'NONE' | 'UNKNOWN' | 'BLOCKED' }
   | { readonly state: 'SETTLED' | 'RELEASED'; readonly units: number };
 
+export type HeadingBudgetSnapshot = {
+  readonly status: HeadingBudgetStatus;
+  readonly quote: {
+    readonly reserveUnits: number;
+    readonly reserveAvailable: boolean;
+    readonly heldUnits: number;
+  };
+};
+
 export const HEADING_PROPOSAL_FIELD = '/hero/heading';
 export const HEADING_PROPOSAL_EXAMPLE = 'Предложи новый заголовок';
 export const HEADING_PROMPT_LIMIT = 120;

@@ -5,8 +5,9 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { UsageLedger } from '../../server/ai/usage-ledger';
 import { WEB_PAGE_WORKSPACE_HTTP_SCOPE } from '../../server/projects/c-test-web-page-policy';
-import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Locator, type Page, type Request, type TestInfo } from '@playwright/test';
 import { provisionDevPassword } from './dev-password';
 import { HEADING_APPLY, HEADING_APPLY_PROFILE, HEADING_BUDGET_PROFILE, HEADING_BUDGET_STATUS_PROFILE, HEADING_BUDGET_STATUS_ROUTE, HEADING_PROPOSAL_PROFILE, HEADING_PROPOSAL_ROUTE } from '../../src/projects/heading-proposal.dto';
 import { WEB_PAGE_COMMAND_VERSION, WEB_PAGE_WORKSPACE_COMMAND_VERSION } from '../../src/projects/web-page-repository.dto';
@@ -4773,7 +4774,7 @@ for (const authFirst of [false, true]) {
   });
 }
 
-async function budgetCounters(state: string, documentWrites: number, info: TestInfo) {
+async function budgetCounters(state: string, documentWrites: number, info: TestInfo, successful = 1) {
   const usage = new DatabaseSync(join(dirname(state), 'ai-budget.sqlite'), { readOnly: true });
   const evidenceDb = new DatabaseSync(join(dirname(state), 'ai-fake-evidence.sqlite'), { readOnly: true });
   try {
@@ -4786,8 +4787,9 @@ async function budgetCounters(state: string, documentWrites: number, info: TestI
       providerCalls: evidenceDb.prepare('SELECT count(*) AS n FROM usage').get()?.n,
       documentWrites,
     };
-    expect(metrics).toEqual({ providerCalls: 1, reservations: 1, debits: 1, remaining: 7, states: 'SETTLED', documentWrites });
     await info.attach('ai-budget-counters', { body: JSON.stringify(metrics), contentType: 'application/json' });
+    expect(metrics).toEqual({ providerCalls: successful, reservations: successful, debits: successful,
+      remaining: 10 - successful * 3, states: Array(successful).fill('SETTLED').join(','), documentWrites });
   } finally { evidenceDb.close(); usage.close(); }
 }
 
@@ -4942,3 +4944,243 @@ test('AI Budget Safe Apply preserves both project drafts and writes only on expl
     await budgetCounters(pilot.info.state, writes, info);
   } finally { await cleanup(children); }
 });
+
+test('AI Budget fast Enter repeat preserves the original intent and displays the server quote and charge', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const pilot = await start(children, [...safeFlags, '--ai-budget-fake']);
+    await enter(page, pilot);
+    await libraryCreate(page, 'Синтетическая проверка Enter');
+    await openLibraryProject(page, 'Синтетическая проверка Enter');
+    const requests: Request[] = [];
+    let writes = 0;
+    page.on('request', request => {
+      if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) requests.push(request);
+      if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+    });
+    await page.getByRole('button', { name: 'AI Chat', exact: true }).press('Enter');
+    const chat = page.getByRole('dialog', { name: 'AI Chat' });
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    const submit = chat.getByRole('button', { name: 'Получить предложение' });
+    await expect(submit).toBeEnabled();
+    await submit.focus();
+    await page.evaluate(() => {
+      const times: number[] = [];
+      const proposalsBeforeKey: boolean[] = [];
+      window.addEventListener('keydown', event => {
+        if (event.key !== 'Enter') return;
+        times.push(event.timeStamp);
+        proposalsBeforeKey.push(Boolean(document.querySelector('[aria-label="Предложение"]')));
+      });
+      Object.assign(window, { budgetFixtureKeys: { times, proposalsBeforeKey } });
+    });
+    const before = await chat.innerText();
+    await page.keyboard.press('Enter');
+    await Promise.all([page.waitForTimeout(220), expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible()]);
+    await page.keyboard.press('Enter');
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+    const observed = await page.evaluate(() => (window as Window & {
+      budgetFixtureKeys?: { times: number[]; proposalsBeforeKey: boolean[] };
+    }).budgetFixtureKeys ?? { times: [], proposalsBeforeKey: [] });
+    const keys = observed.times;
+    const firstWasVisible = observed.proposalsBeforeKey[1];
+    const after = await chat.innerText();
+    await info.attach('keyboard-and-budget', { body: JSON.stringify({
+      intervalMs: keys[1] - keys[0], firstWasVisible, requests: requests.length,
+      distinctIds: new Set(requests.map(request => request.postDataJSON().operationId)).size, writes, before, after,
+    }), contentType: 'application/json' });
+    await evidence(page, info, 'ai-budget-fast-enter');
+    await budgetCounters(pilot.info.state, writes, info);
+    expect(firstWasVisible).toBe(true);
+    expect(keys[1] - keys[0]).toBeGreaterThanOrEqual(220);
+    expect(requests).toHaveLength(1);
+    expect(writes).toBe(0);
+    expect(before).toContain('Необходимый резерв: 6 тест. ед.');
+    expect(after).toContain('Списано: 3 тест. ед.');
+    expect(after).toContain('Версия страницы прежняя.');
+    await expect(submit).toBeFocused();
+    await expect(submit).toHaveAttribute('aria-disabled', 'true');
+
+    // Repeat the same submit even without native button activation.
+    await submit.evaluate(element => (element as HTMLButtonElement).form!.requestSubmit());
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+    expect(requests).toHaveLength(1);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'AI Chat', exact: true }).press('Enter');
+    await expect(chat.getByRole('status')).toContainText('Расход подтверждён. Текст предложения недоступен.');
+    await expect(submit).toBeDisabled();
+    expect(requests).toHaveLength(1);
+    const prepare = chat.getByRole('button', { name: 'Подготовить новый запрос' });
+    await prepare.press('Enter');
+    await expect(chat.getByLabel('Запрос')).toBeFocused();
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toHaveCount(0);
+    expect(requests).toHaveLength(1);
+    // Reopening the dialog clears its draft prompt. Preparing the intent still sends nothing.
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    expect(requests).toHaveLength(1);
+    await submit.click();
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+    await expect(chat).toContainText('Резерв сейчас недоступен.');
+    expect(requests).toHaveLength(2);
+    expect(new Set(requests.map(request => request.postDataJSON().operationId)).size).toBe(2);
+    expect(writes).toBe(0);
+    await budgetCounters(pilot.info.state, writes, info, 2);
+  } finally { await cleanup(children); }
+});
+
+test('AI Budget slow result, keyboard auto-repeat and actual double-click never reissue the same intent', async ({ page }, info) => {
+  const children: Instance[] = [];
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const pilot = await start(children, [...safeFlags, '--ai-budget-fake']);
+    await enter(page, pilot);
+    await libraryCreate(page, 'Синтетическая проверка жестов');
+    await openLibraryProject(page, 'Синтетическая проверка жестов');
+    const requests: Request[] = [];
+    let writes = 0;
+    page.on('request', request => {
+      if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) requests.push(request);
+      if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+    });
+    let accepted!: () => void;
+    const arrived = new Promise<void>(resolve => { accepted = resolve; });
+    await page.route('**/proposals/hero-heading-v1', async route => {
+      const completed = await route.fetch({ maxRetries: 0 });
+      expect(completed.status()).toBe(200);
+      accepted();
+      await barrier;
+      await route.fulfill({ response: completed });
+    }, { times: 1 });
+    await page.getByRole('button', { name: 'AI Chat', exact: true }).press('Enter');
+    const chat = page.getByRole('dialog', { name: 'AI Chat' });
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    const submit = chat.getByRole('button', { name: 'Получить предложение' });
+    await expect(submit).toBeEnabled();
+    await submit.focus();
+    await page.evaluate(() => {
+      const repeated: boolean[] = [];
+      document.addEventListener('keydown', event => { if (event.key === 'Enter') repeated.push(event.repeat); });
+      Object.assign(window, { budgetFixtureRepeatedKeys: repeated });
+    });
+    const bounds = (await submit.boundingBox())!;
+    const doubleClick = () => page.mouse.dblclick(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2, { delay: 35 });
+    await page.keyboard.down('Enter');
+    await arrived;
+    await expect(chat.getByRole('status')).toContainText('резервируем до 6 тест. ед.');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    expect(requests).toHaveLength(1);
+    await doubleClick();
+    expect(requests).toHaveLength(1);
+    release();
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+    // The disabled submit remains at the same target after the result.
+    await doubleClick();
+    expect(requests).toHaveLength(1);
+    await submit.focus();
+    await page.keyboard.press('Space');
+    expect(requests).toHaveLength(1);
+    await page.keyboard.down('Enter');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    await expect(submit).toHaveAttribute('aria-disabled', 'true');
+    const repeats = await page.evaluate(() => (window as Window & { budgetFixtureRepeatedKeys?: boolean[] }).budgetFixtureRepeatedKeys ?? []);
+    expect(repeats.filter(Boolean)).toHaveLength(2);
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toHaveCount(1);
+    expect(requests).toHaveLength(1);
+    expect(writes).toBe(0);
+    await budgetCounters(pilot.info.state, writes, info);
+  } finally { release(); await cleanup(children); }
+});
+
+test('AI Budget status shows a scoped held reserve and a verified no-charge release without dispatch or writes', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const pilot = await start(children, [...safeFlags, '--ai-budget-fake']);
+    await enter(page, pilot);
+    const creating = page.waitForResponse(response => response.url().endsWith('/commands/create-web-page-project-v1') && response.ok());
+    await libraryCreate(page, 'Синтетический резерв');
+    const created = (await (await creating).json()).result.receipt;
+    await openLibraryProject(page, 'Синтетический резерв');
+    const operationId = crypto.randomUUID();
+    const state = JSON.parse(readFileSync(pilot.info.state, 'utf8'));
+    const ledgerFile = new DatabaseSync(join(dirname(pilot.info.state), 'ai-budget.sqlite'), { readOnly: true });
+    const policy = ledgerFile.prepare('SELECT cap,reserve FROM policy').get() as { cap: number; reserve: number };
+    ledgerFile.close();
+    const ledger = new UsageLedger(dirname(pilot.info.state), { ...policy, id: state.aiBudget }, false);
+    try {
+      // The fixture creates a trusted local outcome without calling any provider.
+      const admission = ledger.reserve({ account: 'a'.repeat(32), projectId: created.revision.projectId,
+        operationId, digest: created.document.sha256 });
+      if (admission.kind !== 'admitted') throw Error('Expected fixture admission');
+      expect(ledger.claim(admission.attempt)).toBe(true);
+      ledger.unknown(admission.attempt);
+      let proposals = 0, writes = 0;
+      page.on('request', request => {
+        if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) proposals++;
+        if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+      });
+      const open = page.getByRole('button', { name: 'AI Chat', exact: true });
+      const chat = page.getByRole('dialog', { name: 'AI Chat' });
+      await open.press('Enter');
+      await expect(chat.getByRole('status')).toContainText('Удерживается резерв: 6 тест. ед.');
+      await expect(chat).toContainText('Резерв сейчас недоступен.');
+      const submit = chat.getByRole('button', { name: 'Получить предложение' });
+      await expect(submit).toBeDisabled();
+      expect(ledger.settle(admission.attempt, { ...admission.attempt, units: 0 })).toBe(true);
+      await chat.getByRole('button', { name: 'Проверить статус' }).press('Enter');
+      await expect(chat.getByRole('status')).toContainText('Подтверждено отсутствие расхода. Резерв освобождён.');
+      await expect(chat).toContainText('Резерв доступен.');
+      await expect(chat.getByLabel('Запрос')).toBeFocused();
+      await expect(chat.getByRole('region', { name: 'Предложение' })).toHaveCount(0);
+      await expect(chat.getByRole('button', { name: 'Подготовить новый запрос' })).toBeVisible();
+      await expect(page.getByTestId('pilot-revision')).toHaveText(created.document.revisionId);
+      expect(proposals).toBe(0);
+      expect(writes).toBe(0);
+      await evidence(page, info, 'ai-budget-zero-charge');
+    } finally { ledger.close(); }
+  } finally { await cleanup(children); }
+});
+
+for (const width of [1440, 390, 320]) {
+  for (const [theme, mode] of [['Светлая', 'light'], ['Тёмная', 'dark'], ['Системная', 'system']] as const) {
+    test(`AI Budget quote, result and visible focus at ${width}px in ${mode}`, async ({ page }, info) => {
+      const children: Instance[] = [];
+      try {
+        await page.setViewportSize({ width, height: 900 });
+        await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+        const pilot = await start(children, [...adoptionFlags, '--safe-apply', '--ai-budget-fake']);
+        await enter(page, pilot);
+        await libraryMain(page).getByRole('combobox', { name: 'Тема оболочки' }).selectOption({ label: theme });
+        const project = 'Синтетический проект темы';
+        await createAdopted(page, project);
+        await openAdopted(page, project).click();
+        const open = visibleStudio(page).getByRole('button', { name: 'AI Chat', exact: true });
+        await open.press('Enter');
+        const chat = page.getByRole('dialog', { name: 'AI Chat' });
+        const prompt = chat.getByLabel('Запрос');
+        await expect(prompt).toBeFocused();
+        await expect(prompt).toHaveAccessibleDescription(/Необходимый резерв: 6 тест. ед./);
+        await page.keyboard.press('Tab');
+        const focus = await createFocusSnapshot(page);
+        expect(focus.visible).toBe(true);
+        expect(parseFloat(focus.outlineWidth ?? '')).toBeGreaterThan(0);
+        await expect(chat.getByRole('button', { name: 'Использовать пример' })).toBeFocused();
+        await page.keyboard.press('Enter');
+        const submit = chat.getByRole('button', { name: 'Получить предложение' });
+        await submit.press('Enter');
+        await expect(chat.getByRole('status')).toContainText('Списано: 3 тест. ед.');
+        const layout = await chat.evaluate(dialog => ({
+          viewport: document.documentElement.clientWidth, page: document.documentElement.scrollWidth,
+          dialog: dialog.clientWidth, content: dialog.scrollWidth,
+        }));
+        expect(layout.page).toBeLessThanOrEqual(layout.viewport);
+        expect(layout.content).toBeLessThanOrEqual(layout.dialog);
+        await evidence(page, info, `ai-budget-${width}-${mode}`);
+        await page.keyboard.press('Escape');
+        await expect(open).toBeFocused();
+      } finally { await cleanup(children); }
+    });
+  }
+}
