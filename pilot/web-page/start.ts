@@ -11,7 +11,7 @@ import { adoptBTestVolume, createBTestVolume } from '../../server/projects/b-tes
 
 const tmp = realpathSync(tmpdir());
 const { values, tokens } = parseArgs({
-  options: { 'dev-password': { type: 'boolean' }, resume: { type: 'string' }, port: { type: 'string' }, 'test-drop-edit': { type: 'boolean' }, 'test-drop-site': { type: 'boolean' }, 'test-drop-shell': { type: 'boolean' } },
+  options: { 'unified-workspace': { type: 'boolean' }, 'project-library': { type: 'boolean' }, 'dev-password': { type: 'boolean' }, resume: { type: 'string' }, port: { type: 'string' }, 'test-drop-edit': { type: 'boolean' }, 'test-drop-site': { type: 'boolean' }, 'test-drop-shell': { type: 'boolean' } },
   tokens: true,
 });
 const namesSeen = new Set<string>();
@@ -20,11 +20,13 @@ for (const token of tokens) {
   namesSeen.add(token.name);
 }
 const path = values.resume;
+const projectLibrary = values['project-library'] === true;
+const unifiedWorkspace = values['unified-workspace'] === true;
 const drop = values['test-drop-edit'] === true;
 const port = values.port === undefined ? undefined : Number(values.port);
 if ((path !== undefined && !path)
   || (values.port !== undefined && (!/^[0-9]{4,5}$/.test(values.port) || !port || port < 1024 || port > 65535))) {
-  throw Error('Usage: start.ts [--dev-password] [--resume PATH] [--port PORT] [--test-drop-edit] [--test-drop-site] [--test-drop-shell]');
+  throw Error('Usage: start.ts [--dev-password] [--project-library] [--unified-workspace] [--resume PATH] [--port PORT] [--test-drop-edit] [--test-drop-site] [--test-drop-shell]');
 }
 
 function loadVolumes(file: string): { main: string; ledger: string } {
@@ -48,7 +50,15 @@ const assets = new Map<string, CWebAsset>();
 function add(url: string, file: string, mediaType: string, limit: number) {
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) throw Error('PILOT_ASSET');
-  assets.set(url, { mediaType, body: readFileSync(file) });
+  let body = readFileSync(file);
+  if (url === '/' && (projectLibrary || unifiedWorkspace)) {
+    const original = body.toString('utf8');
+    const attributes = [projectLibrary && 'data-project-library="enabled"', unifiedWorkspace && 'data-unified-workspace="enabled"'].filter(Boolean).join(' ');
+    const optedIn = original.replace('<html lang="ru">', '<html lang="ru" ' + attributes + '>');
+    if (optedIn === original) throw Error('PILOT_OPT_IN');
+    body = Buffer.from(optedIn);
+  }
+  assets.set(url, { mediaType, body });
 }
 add('/', join(dist, 'index.html'), 'text/html; charset=utf-8', 8192);
 const names = readdirSync(join(dist, 'assets'));
@@ -63,6 +73,8 @@ for (const name of names) {
 }
 add('/icons/globe-01.svg', fileURLToPath(new URL('../../public/icons/globe-01.svg', import.meta.url)),
   'image/svg+xml', 16 * 1024);
+
+if (unifiedWorkspace) add('/ds/close-1.svg', fileURLToPath(new URL('../../public/ds/close-1.svg', import.meta.url)), 'image/svg+xml', 4096);
 
 const directory = mkdtempSync(join(tmp, 'zarya-web-browser-'));
 const state = path ?? join(directory, 'volumes.json');

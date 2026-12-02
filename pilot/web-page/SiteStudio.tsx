@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useId, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { normalizeSiteSlug, siteSlug, SITE_PAGE_LIMIT, type PersistedSite, type SiteMetadata } from '../../src/projects/site-manifest.dto';
 import type { SiteShell } from '../../src/projects/site-shell.dto';
 import { SiteShellPart } from './SiteShell';
@@ -18,24 +18,36 @@ export type SiteEdits = {
 };
 type ReadState = { key: string; kind: 'ready'; page: EditableWebPage } | { key: string; kind: 'loading' | 'error' };
 
-function SitePreview({ manifest, token, documents, shell, shellDirty, editingLocked, onNavigate, onEdit }: {
+export type PreviewSelection = { path: string; documentId?: string; revisionId?: string; projectRevisionId?: string };
+type PreviewNavigation = {
+  selection: PreviewSelection | null;
+  onSelect: (selection: PreviewSelection) => void;
+};
+function pinRoute(manifest: SiteManifest, path: string): PreviewSelection {
+  const page = routePage(manifest, path);
+  return { path, documentId: page?.documentId, revisionId: page?.revisionId, projectRevisionId: page?.projectRevisionId };
+}
+
+function SitePreview({ manifest, token, documents, shell, shellDirty, editingLocked, onNavigate, onEdit, selection, onSelect }: PreviewNavigation & {
   manifest: SiteManifest; token: string; documents: readonly WebPageDocumentSummary[];
   shell: SiteShell | null; shellDirty: boolean; editingLocked: boolean;
   onNavigate: () => void; onEdit: (document: WebPageDocumentSummary) => void;
 }) {
   const [width, setWidth] = useState(1080);
-  const [path, setPath] = useState('/');
+  const pin = selection ?? pinRoute(manifest, '/');
+  const { path } = pin;
+  const initialPin = useRef(pin);
   const [state, setState] = useState<ReadState>({ key: '', kind: 'loading' });
   const heading = useRef<HTMLHeadingElement>(null);
-  const currentPath = useRef('/');
-  const selected = routePage(manifest, path);
+  const pageAtRoute = routePage(manifest, path);
+  const selected = pageAtRoute && pageAtRoute.documentId === pin.documentId && pageAtRoute.revisionId === pin.revisionId
+    && pageAtRoute.projectRevisionId === pin.projectRevisionId ? pageAtRoute : undefined;
   const doc = documents.find(item => item.documentId === selected?.documentId);
   const selectPath = useCallback((next: string) => {
-    if (currentPath.current === next) return;
-    currentPath.current = next;
+    if (path === next && selected) return;
     onNavigate();
-    setPath(next);
-  }, [onNavigate]);
+    onSelect(pinRoute(manifest, next));
+  }, [path, selected, manifest, onSelect, onNavigate]);
 
   function followLink(event: MouseEvent<HTMLElement>) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -44,17 +56,19 @@ function SitePreview({ manifest, token, documents, shell, shellDirty, editingLoc
     if (href) selectPath(href.slice(1));
   }
 
+  useLayoutEffect(() => {
+    onSelect(initialPin.current);
+    window.history.replaceState(null, '', '#' + initialPin.current.path);
+    return () => window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  }, [onSelect]);
+
   useEffect(() => {
-    window.history.replaceState(null, '', '#/');
     const change = () => {
       if (window.location.hash.startsWith('#/')) selectPath(window.location.hash.slice(1));
       else if (!window.location.hash) selectPath('/');
     };
     window.addEventListener('hashchange', change);
-    return () => {
-      window.removeEventListener('hashchange', change);
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    };
+    return () => window.removeEventListener('hashchange', change);
   }, [selectPath]);
 
   const docId = doc?.documentId, ref = doc?.revision, revisionId = doc?.revisionId, sha = doc?.sha256;
@@ -103,7 +117,8 @@ function SitePreview({ manifest, token, documents, shell, shellDirty, editingLoc
     {doc && <button className="z-button" type="button"
       disabled={editingLocked || state.key !== readKey || state.kind !== 'ready'}
       onClick={() => { if ((window.location.hash.slice(1) || '/') === path) onEdit(doc); }}>Редактировать эту страницу</button>}
-    {!selected ? <p role="status">У проекта нет страницы по этому адресу.</p>
+    {!selected ? <p role="status">{pin.documentId ? 'Прежняя страница или её ревизия недоступна. Выберите страницу для просмотра.' : 'У проекта нет страницы по этому адресу.'}</p>
+      : !doc ? <p role="alert">Подтверждённый документ недоступен. Выберите страницу для просмотра.</p>
       : state.key !== readKey || state.kind === 'loading' ? <p role="status">Загружаем подтверждённую страницу…</p>
         : state.kind === 'error' ? <p role="alert">Не удалось открыть подтверждённую ревизию. Проверьте сессию и вернитесь в редактор.</p>
           : state.kind === 'ready' && <div className={'live-site-paper' + (shell ? ' site-shell-paper' : '')}
@@ -124,9 +139,9 @@ function SitePreview({ manifest, token, documents, shell, shellDirty, editingLoc
   </section>;
 }
 
-export function SiteStudio({ view, projectId, documents, complete, token, activeId, busy, editingLocked, canAdd, canSave, snapshot, shell, shellDirty, siteState,
-  draft, feedback, onAdd, onSave, onRetry, onView, onEdit, onWorkspace, onDraftChange, onPreviewNavigate }: {
-  view: SiteView; projectId: string; documents: readonly WebPageDocumentSummary[]; complete: boolean; token: string; activeId: string;
+export function SiteStudio({ view, projectId, documents, complete, listUnavailable, token, activeId, busy, editingLocked, canAdd, canSave, snapshot, shell, shellDirty, siteState,
+  draft, feedback, onAdd, onSave, onRetry, onView, onEdit, onWorkspace, onDraftChange, onPreviewNavigate, selection, onSelect }: PreviewNavigation & {
+  view: SiteView; projectId: string; documents: readonly WebPageDocumentSummary[]; complete: boolean; listUnavailable: boolean; token: string; activeId: string;
   busy: boolean; editingLocked: boolean; canAdd: boolean; canSave: boolean; snapshot: PersistedSite | null; shell: SiteShell | null; shellDirty: boolean;
   siteState: 'loading' | 'error' | 'ready'; draft: SiteEdits | null;
   feedback: ReactNode; onAdd: () => void; onSave: (site: SiteMetadata) => void; onRetry: () => void;
@@ -153,7 +168,7 @@ export function SiteStudio({ view, projectId, documents, complete, token, active
     const doc = documents.find(entry => entry.documentId === page.documentId);
     return doc?.revisionId !== page.revisionId || doc.sha256 !== page.sha256;
   });
-  const issue = siteState !== 'ready' ? null
+  const issue = siteState !== 'ready' || listUnavailable ? null
     : mismatchedPins ? 'Список страниц не совпадает с подтверждённой структурой. Откройте проект через Workspace.'
       : !complete ? 'Список подтверждённых страниц неполный. Загрузите документы в Workspace.'
         : validateSiteManifest(manifest, projectId, documents);
@@ -190,7 +205,7 @@ export function SiteStudio({ view, projectId, documents, complete, token, active
   if (view === 'editor') return null;
   return <main className="live-site">
     <header><h1 ref={title} tabIndex={-1}>{view === 'site' ? 'Preview сайта' : 'Структура сайта'}</h1><ThemeSelect /></header>
-    {siteState === 'ready' && <p className="live-site-note">{draft ? 'Есть несохранённые изменения структуры.' : snapshot ? 'Открыта подтверждённая структура сайта.' : 'Структура по умолчанию. Сохраните её, чтобы открыть после перезапуска.'}</p>}
+    {siteState === 'ready' && !listUnavailable && <p className="live-site-note">{draft ? 'Есть несохранённые изменения структуры.' : snapshot ? 'Открыта подтверждённая структура сайта.' : 'Структура по умолчанию. Сохраните её, чтобы открыть после перезапуска.'}</p>}
     <div className="live-site-actions">
       <button className="z-button" type="button" onClick={() => onView('editor')} disabled={busy}>Вернуться в Editor</button>
       <button className="z-button" type="button" onClick={onWorkspace} disabled={busy}>К Workspace</button>
@@ -198,20 +213,20 @@ export function SiteStudio({ view, projectId, documents, complete, token, active
         ? <button className="z-button" type="button" onClick={() => onView('structure')}>Структура сайта</button>
         : <><button className="z-button" type="button" onClick={onAdd} disabled={!canAdd || siteState !== 'ready'}>Добавить страницу</button>
           <button className="z-button z-primary" type="button" onClick={() => onSave(siteDraftMetadata(manifest))}
-            disabled={busy || !canSave || siteState !== 'ready' || !!issue || (!draft && !!snapshot)}>Сохранить структуру</button>
-          <button className="z-button" type="button" onClick={() => onView('site')} disabled={busy || siteState !== 'ready' || !!issue}>Preview сайта</button></>}
+            disabled={busy || !canSave || listUnavailable || siteState !== 'ready' || !!issue || (!draft && !!snapshot)}>Сохранить структуру</button>
+          <button className="z-button" type="button" onClick={() => onView('site')} disabled={busy || listUnavailable || siteState !== 'ready' || !!issue}>Preview сайта</button></>}
     </div>
     {feedback}
     <p className="live-site-position" role="status">{position}</p>
     {issue && <p role="alert">{issue}</p>}
     {documents.length >= SITE_PAGE_LIMIT && <p>Достигнут лимит страниц локального профиля ({SITE_PAGE_LIMIT}).</p>}
-    {view === 'structure' && siteState === 'ready' && <p className="live-site-note">Название в навигации хранится отдельно от заголовка Hero. Черновик структуры живёт в этой вкладке.</p>}
+    {view === 'structure' && siteState === 'ready' && !listUnavailable && <p className="live-site-note">Название в навигации хранится отдельно от заголовка Hero. Черновик структуры живёт в этой вкладке.</p>}
     {view === 'site' && <p>Навигация показывает текущую структуру сайта. Содержимое страниц открывается по подтверждённым ревизиям.</p>}
     {siteState === 'loading' && <p aria-live="polite">Читаем подтверждённую структуру…</p>}
     {siteState === 'error' && <p role="alert">Не удалось прочитать структуру. <button type="button" className="z-button" onClick={onRetry}>Повторить чтение</button></p>}
-    {view === 'site' && !issue && siteState === 'ready' ? <SitePreview manifest={preview} token={token} documents={documents} shell={shell} shellDirty={shellDirty}
+    {view === 'site' && !issue && !listUnavailable && siteState === 'ready' ? <SitePreview selection={selection} onSelect={onSelect} manifest={preview} token={token} documents={documents} shell={shell} shellDirty={shellDirty}
       editingLocked={busy || editingLocked} onNavigate={onPreviewNavigate} onEdit={onEdit} />
-      : view === 'structure' && siteState === 'ready' && <ol className="live-site-pages" aria-label="Порядок страниц">
+      : view === 'structure' && siteState === 'ready' && !listUnavailable && <ol className="live-site-pages" aria-label="Порядок страниц">
         {pages.map((page, index) => {
           const rowId = homeName + '-row-' + page.documentId;
           const slug = siteSlug(page.slug);

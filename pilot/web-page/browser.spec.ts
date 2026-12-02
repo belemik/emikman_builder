@@ -119,13 +119,13 @@ async function reauthorize(page: Page, pilot: Instance, role: 'ownerCode' | 'for
   await submitPassword(page, 'Обновить сессию');
 }
 
-async function expiredPilot() {
+async function expiredPilot(args: readonly string[] = []) {
   const children: Instance[] = [];
   const directory = mkdtempSync(join(realpathSync(tmpdir()), 'zarya-pilot-clock-'));
   const file = join(directory, 'offset');
   writeFileSync(file, '0');
   try {
-    const instance = await start(children, [], undefined, file);
+    const instance = await start(children, args, undefined, file);
     return {
       instance,
       advanceTo(offsetMs: number) { writeFileSync(file, String(offsetMs)); },
@@ -2276,6 +2276,545 @@ test('mixed WebPage versions keep the shell and page A pin while page B recovers
   } finally { await cleanup(children); }
 });
 
+const openLibrary = (page: Page) => page.getByRole('main', { name:'Мои проекты' });
+async function libraryCreate(page: Page, title: string) {
+  await page.getByRole('button',{name:'Создать проект',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'Создать проект'});
+  await dialog.getByLabel('Название первой страницы').fill(title);
+  await dialog.getByRole('button',{name:'Создать',exact:true}).click();
+  await expect(openLibrary(page).getByRole('button',{name:'Открыть проект '+title,exact:true})).toBeVisible();
+}
+const libraryFlags=['--project-library'] as const;
+
+test('Workspace creates, searches and reopens a live project while keeping drafts and revision pins', async ({ page,browser },info) => {
+  const children:Instance[]=[];
+  try {
+    const first=await start(children,libraryFlags);
+    await page.setViewportSize({width:1440,height:940});
+    await enter(page,first);
+    const workspace=openLibrary(page);
+    await libraryCreate(page,'Проект контрольной мастерской');
+    await libraryCreate(page,'Другой рабочий проект');
+    await evidence(page,info,'workspace-real-desktop');
+    await workspace.getByRole('button',{name:'Открыть проект Проект контрольной мастерской',exact:true}).click();
+    await edit(page,'Подтверждённая мастерская');
+    await page.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await expect(page.getByTestId('storage-status')).toHaveText('Сохранено');
+    const firstPin=await page.getByTestId('pilot-revision').textContent();
+    const inspector=page.getByRole('complementary',{name:'Inspector WebPage'});
+    await inspector.getByLabel(/^Заголовок/).fill('Черновик после сохранения');
+    await page.getByRole('button',{name:'К Workspace'}).press('Enter');
+    await expect(workspace.getByRole('heading',{name:'Мои проекты',exact:true})).toBeFocused();
+    await expect(workspace.getByRole('region',{name:'Открытая Studio'})).toContainText('правки и незавершённые действия остаются');
+    await page.keyboard.press('/');
+    const query=workspace.getByRole('searchbox');
+    await expect(query).toBeFocused();
+    await query.fill('Другой');
+    await workspace.getByRole('button',{name:'Открыть проект Другой рабочий проект',exact:true}).click();
+    const protection=page.getByRole('dialog',{name:'Переключить проект?'});
+    await expect(protection).toBeVisible();
+    await protection.getByRole('button',{name:'Остаться в Workspace',exact:true}).press('Enter');
+    await expect(protection).toHaveCount(0);
+    await expect(workspace.getByRole('button',{name:'Открыть проект Другой рабочий проект',exact:true})).toBeFocused();
+    await expect(query).toHaveValue('Другой');
+    await query.fill('подтверждённая');
+    await expect(workspace.getByRole('article')).toHaveCount(1);
+    await workspace.getByRole('button',{name:'Список',exact:true}).press('Enter');
+    await expect(workspace.getByRole('button',{name:'Список',exact:true})).toHaveAttribute('aria-pressed','true');
+    await workspace.getByRole('button',{name:'Продолжить проект Подтверждённая мастерская',exact:true}).click();
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Черновик после сохранения');
+    await expect(page.getByTestId('pilot-revision')).toHaveText(firstPin!);
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Черновик после сохранения');
+    await inspector.getByRole('button',{name:'Применить',exact:true}).click();
+    const write=page.waitForResponse(r=>r.url().endsWith('/commands/save-web-page-v1')&&r.ok());
+    await page.getByRole('button',{name:'Сохранить',exact:true}).click();
+    const { receipt }=(await (await write).json()).result;
+    await expect(page.getByTestId('storage-status')).toHaveText('Сохранено');
+    await page.getByRole('button',{name:'К Workspace'}).click();
+    await expect(query).toHaveValue('подтверждённая');
+    await expect(workspace.getByRole('button',{name:'Список',exact:true})).toHaveAttribute('aria-pressed','true');
+    await page.close();
+    await first.close();
+
+    const resumed=await start(children,[...libraryFlags,'--resume',first.info.state]);
+    const next=await browser.newPage();
+    await enter(next,resumed);
+    const library=openLibrary(next);
+    await library.getByRole('searchbox').fill('Черновик после сохранения');
+    await library.getByRole('button',{name:'Открыть проект Черновик после сохранения',exact:true}).click();
+    await expect(next.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    await expect(next.getByTestId('pilot-digest')).toHaveText(receipt.document.sha256);
+    await expect(next.getByRole('region',{name:'Canvas WebPage'})).toContainText('Черновик после сохранения');
+    await next.close();
+  } finally { await cleanup(children); }
+});
+
+test('Workspace owner isolation and CAS hold across library navigation', async ({ page,browser }) => {
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,libraryFlags);
+    await enter(page,server);
+    const library=openLibrary(page);
+    await libraryCreate(page,'Приватная мастерская');
+    const firstProject=library.getByRole('button',{name:'Открыть проект Приватная мастерская'});
+    await firstProject.click();
+    await edit(page,'Мой конфликтующий черновик');
+    await page.getByRole('button',{name:'К Workspace'}).click();
+    const foreign=await browser.newPage();
+    await enter(foreign,server,'foreignCode');
+    await expect(openLibrary(foreign)).toContainText('У вас пока нет проектов.');
+    await expect(openLibrary(foreign)).not.toContainText('Приватная мастерская');
+    await foreign.close();
+
+    const second=await browser.newPage();
+    await enter(second,server);
+    await openLibrary(second).getByRole('button',{name:'Открыть проект Приватная мастерская'}).click();
+    await edit(second,'Подтверждено другой вкладкой');
+    await second.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await expect(second.getByTestId('storage-status')).toHaveText('Сохранено');
+    await library.getByRole('button',{name:'Продолжить в Studio',exact:true}).click();
+    await page.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await expect(page.getByTestId('storage-status')).toContainText('Конфликт ревизий');
+    await page.getByRole('button',{name:'К Workspace'}).click();
+    await library.getByRole('button',{name:'Закрыть проект в Studio',exact:true}).click();
+    const guard=page.getByRole('dialog',{name:'Закрыть проект в Studio?'});
+    await expect(guard.getByRole('textbox',{name:'Правки для ручного копирования'})).toHaveValue(/Мой конфликтующий черновик/);
+    await page.keyboard.press('Escape');
+    await library.getByRole('button',{name:'Продолжить в Studio',exact:true}).click();
+    await expect(page.getByRole('region',{name:'Canvas WebPage'})).toContainText('Мой конфликтующий черновик');
+    await expect(page.getByRole('button',{name:'Сохранить',exact:true})).toBeDisabled();
+    await second.close();
+  } finally { await cleanup(children); }
+});
+
+test('Workspace reports bounded owner results and adapts to three themes at all widths', async ({ page },info) => {
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,libraryFlags);
+    await enter(page,server);
+    const library=openLibrary(page);
+    await libraryCreate(page,'Проект из ограниченной выдачи');
+    await page.route('**/commands/list-web-page-documents-v1',async route=>{
+      const upstream=await route.fetch();
+      const data=await upstream.json();
+      if(data.result?.kind==='web-page-list') data.result.truncated=true;
+      await route.fulfill({response:upstream,json:data});
+    });
+    await library.getByRole('button',{name:'Обновить список'}).click();
+    await expect(library).toContainText('Доступна часть списка.');
+    await expect(library.getByRole('article')).not.toContainText('1 страница');
+    await library.getByRole('searchbox').fill('Другой');
+    await expect(library).toContainText('По этому запросу проектов в выдаче нет.');
+    await library.getByRole('searchbox').clear();
+    for (const width of [1440,768,390,320]) {
+      await page.setViewportSize({width,height:900});
+      const theme=page.getByLabel('Тема оболочки');
+      for (const mode of ['light','dark','system']) {
+        await theme.selectOption(mode);
+        if(mode==='system') await page.emulateMedia({colorScheme:'light',reducedMotion:'reduce'});
+        await expect(page.locator('.zs-platform')).toHaveAttribute('data-zarya-scheme',mode==='system'?'light':mode);
+        await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+        if (mode==='dark'&&width!==320) await evidence(page,info,'workspace-real-'+width);
+      }
+    }
+  } finally { await cleanup(children); }
+});
+
+test('Workspace retains the original receipt and newer draft after a lost save response', async ({ page }) => {
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,[...libraryFlags,'--test-drop-edit']);
+    await enter(page,server);
+    await libraryCreate(page,'Сверка в Workspace');
+    await openLibrary(page).getByRole('button',{name:'Открыть проект Сверка в Workspace'}).click();
+    await edit(page,'Первая отправленная правка');
+    let submitted:string|null=null;
+    let writes=0;
+    page.on('request',request=>{
+      if(request.url().endsWith('/commands/save-web-page-v1')){ writes++; submitted=request.postData(); }
+    });
+    await page.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await expect(page.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+    const inspector=page.getByRole('complementary',{name:'Inspector WebPage'});
+    await inspector.getByLabel(/^Заголовок/).fill('Более новый ввод после отправки');
+    await page.getByRole('button',{name:'К Workspace'}).click();
+    const library=openLibrary(page);
+    const statusRequest=page.waitForRequest(req=>req.url().endsWith('/status/save-web-page-v1'));
+    const statusReply=page.waitForResponse(reply=>reply.url().endsWith('/status/save-web-page-v1')&&reply.ok());
+    await library.getByRole('button',{name:'Проверить receipt'}).click();
+    expect((await statusRequest).postData()).toBe(submitted);
+    const { result:{ receipt } }=(await (await statusReply).json());
+    await expect(library).toContainText('предыдущая ревизия подтверждена');
+    await library.getByRole('button',{name:'Продолжить в Studio',exact:true}).click();
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Более новый ввод после отправки');
+    await expect(page.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    await expect(page.getByRole('button',{name:'Сохранить',exact:true})).toBeDisabled();
+    expect(writes).toBe(1);
+  } finally { await cleanup(children); }
+});
+
+const adoptionFlags=['--unified-workspace'] as const;
+const libraryMain=(page:Page)=>page.locator('.lib-frame:not([hidden])');
+const visibleStudio=(page:Page)=>page.locator('[data-library-session]:not([hidden])');
+const openAdopted=(page:Page,title:string)=>libraryMain(page).getByRole('button',{name:'Открыть проект '+title,exact:true});
+async function createAdopted(page:Page,title:string) {
+  await libraryMain(page).getByRole('button',{name:'Создать проект',exact:true}).first().click();
+  const dialog=page.getByRole('dialog',{name:'Создать проект'});
+  await dialog.getByLabel('Заголовок первой страницы').fill(title);
+  await dialog.getByRole('button',{name:'Создать сайт'}).click();
+  await expect(openAdopted(page,title)).toBeVisible();
+}
+
+test('Unified Workspace adopts real project cards and preserves independent Hero and section drafts', async ({page,browser},info)=>{
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,adoptionFlags);
+    await enter(page,server);
+    await expect(libraryMain(page).getByRole('heading',{name:'С чего начнём?'})).toBeVisible();
+    await createAdopted(page,'Атлас мастерских');
+    await createAdopted(page,'Библиотека лекций');
+    const lib=libraryMain(page);
+    await expect(lib.locator('.lib-mini')).toHaveCount(2);
+    const rename=lib.getByRole('button',{name:'Действия проекта Атлас мастерских'});
+    await rename.click();
+    await lib.getByRole('button',{name:'Назвать в библиотеке'}).click();
+    const dialog=page.getByRole('dialog',{name:'Название в библиотеке'});
+    await expect(dialog).toContainText('в этой вкладке');
+    await dialog.getByLabel('Название проекта').fill('Мой локальный Атлас');
+    await dialog.getByRole('button',{name:'Применить название'}).click();
+    const a=openAdopted(page,'Мой локальный Атлас');
+    await a.click();
+    const view=visibleStudio(page);
+    const inspector=view.getByRole('complementary',{name:'Inspector WebPage'});
+    await expect(view.getByRole('heading',{level:1,name:'Атлас мастерских'})).toBeVisible();
+    await edit(page,'Применённый Атлас');
+    await inspector.getByLabel(/^Заголовок/).fill('Неприменённый Атлас');
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await openAdopted(page,'Библиотека лекций').click();
+    await view.getByRole('button',{name:'Добавить секцию «Текст»'}).click();
+    await inspector.getByLabel(/^Заголовок секции/).fill('Секция лекций');
+    await inspector.getByRole('button',{name:'Применить',exact:true}).click();
+    await inspector.getByLabel(/^Текст секции/).fill('Неприменённый текст лекций');
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await lib.getByLabel('Состояние проекта').selectOption('draft');
+    await expect(lib.locator('.lib-card')).toHaveCount(2);
+    await lib.getByLabel('Сортировка').selectOption('pages');
+    await lib.getByRole('button',{name:'Список',exact:true}).click();
+    await expect(lib.locator('.lib-projects')).toHaveClass(/list/);
+    await lib.getByRole('searchbox').fill('атлас');
+    await expect(lib.locator('.lib-card')).toHaveCount(1);
+    await a.click();
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Неприменённый Атлас');
+    await expect(view.getByRole('region',{name:'Canvas WebPage'})).toContainText('Применённый Атлас');
+    await inspector.getByRole('button',{name:'Применить',exact:true}).click();
+    const writeA=page.waitForResponse(r=>r.url().endsWith('/commands/save-web-page-v1')&&r.ok());
+    await view.getByRole('button',{name:'Сохранить',exact:true}).click();
+    const {receipt:A}=(await (await writeA).json()).result;
+    await expect(view.getByTestId('pilot-revision')).toHaveText(A.document.revisionId);
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await lib.getByRole('searchbox').clear();
+    await expect(lib.locator('.lib-card')).toHaveCount(1);
+    await openAdopted(page,'Библиотека лекций').click();
+    await expect(inspector.getByLabel(/^Текст секции/)).toHaveValue('Неприменённый текст лекций');
+    await inspector.getByRole('button',{name:'Применить',exact:true}).click();
+    const writeB=page.waitForResponse(r=>r.url().endsWith('/commands/save-web-page-v2')&&r.ok());
+    await view.getByRole('button',{name:'Сохранить',exact:true}).click();
+    const {receipt:B}=(await (await writeB).json()).result;
+    await expect(view.getByTestId('pilot-digest')).toHaveText(B.document.sha256);
+    expect(B.projectId).not.toBe(A.projectId);
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await lib.getByLabel('Состояние проекта').selectOption('all');
+    await evidence(page,info,'unified-owner-library');
+    await page.close();
+    await server.close();
+    const restarted=await start(children,[...adoptionFlags,'--resume',server.info.state]);
+    const fresh=await browser.newPage();
+    await enter(fresh,restarted);
+    await openAdopted(fresh,'Неприменённый Атлас').click();
+    await expect(visibleStudio(fresh).getByTestId('pilot-revision')).toHaveText(A.document.revisionId);
+    await expect(visibleStudio(fresh).getByTestId('pilot-digest')).toHaveText(A.document.sha256);
+    await visibleStudio(fresh).getByRole('button',{name:'К Workspace'}).click();
+    await openAdopted(fresh,'Библиотека лекций').click();
+    await expect(visibleStudio(fresh).getByTestId('pilot-revision')).toHaveText(B.document.revisionId);
+    await expect(visibleStudio(fresh).getByTestId('pilot-digest')).toHaveText(B.document.sha256);
+    await expect(visibleStudio(fresh).getByRole('region',{name:'Canvas WebPage'})).toContainText('Неприменённый текст лекций');
+    await fresh.close();
+  } finally { await cleanup(children); }
+});
+
+test('Unified Workspace shares the updated DEV lease and preserves a paused receipt across projects',async({page,browser})=>{
+  const children:Instance[]=[];
+  try{
+    const server=await start(children,[...adoptionFlags,'--test-drop-edit']);
+    await enter(page,server);
+    await createAdopted(page,'Архив событий');
+    await createAdopted(page,'Билетная мастерская');
+    const foreign=await browser.newPage();
+    await enter(foreign,server,'foreignCode');
+    await expect(libraryMain(foreign)).toContainText('Пока нет проектов');
+    await expect(libraryMain(foreign)).not.toContainText('Архив событий');
+    await foreign.close();
+    await openAdopted(page,'Архив событий').click();
+    const view=visibleStudio(page);
+    await edit(page,'Отправленная версия');
+    let firstBytes:string|null=null;
+    let writes=0;
+    page.on('request',request=>{
+      if(request.url().endsWith('/commands/save-web-page-v1')){writes++;firstBytes=request.postData()}
+    });
+    await view.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await expect(view.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+    await view.getByRole('complementary',{name:'Inspector WebPage'}).getByLabel(/^Заголовок/).fill('Ввод поверх неизвестного исхода');
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await openAdopted(page,'Билетная мастерская').click();
+    await view.getByText('Повторная авторизация',{exact:true}).click();
+    await reauthorize(page,server);
+    await expect(view).toContainText('Сессия обновлена для владельца этой ревизии.');
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await openAdopted(page,'Отправленная версия').click();
+    const receiptRequest=page.waitForRequest(request=>request.url().endsWith('/status/save-web-page-v1'));
+    await view.getByRole('button',{name:'Проверить receipt'}).click();
+    expect((await receiptRequest).postData()).toBe(firstBytes);
+    await expect(view.getByTestId('storage-status')).toContainText('предыдущая ревизия подтверждена');
+    await expect(view.getByRole('complementary',{name:'Inspector WebPage'}).getByLabel(/^Заголовок/)).toHaveValue('Ввод поверх неизвестного исхода');
+    expect(writes).toBe(1);
+  } finally{await cleanup(children);}
+});
+
+test('Unified Workspace retains Site Manifest and Site Shell on a live project',async({page})=>{
+  const children:Instance[]=[];
+  try{
+    const server=await start(children,adoptionFlags);
+    await enter(page,server);
+    await createAdopted(page,'Сайт круглого стола');
+    await openAdopted(page,'Сайт круглого стола').click();
+    const view=visibleStudio(page);
+    const nav=view.getByRole('navigation',{name:'Страницы проекта'});
+    await nav.getByRole('button',{name:'Добавить страницу'}).click();
+    await expect(nav.getByRole('button',{name:'Вторая страница события'})).toHaveAttribute('aria-current','page');
+    await nav.getByRole('button',{name:'Структура сайта',exact:true}).click();
+    await view.getByRole('button',{name:'Сохранить структуру'}).click();
+    await expect(view.getByTestId('storage-status')).toHaveText('Структура сохранена');
+    await view.getByRole('button',{name:'Вернуться в Editor'}).click();
+    await view.getByRole('region',{name:'Canvas WebPage'}).getByRole('button',{name:'Выбрать Header'}).click();
+    await view.getByLabel('Название сайта').fill('Общий Header');
+    await view.getByLabel('Подтверждаю изменение общих компонентов').check();
+    await view.getByRole('button',{name:'Сохранить Site Shell'}).click();
+    await expect(view.getByTestId('storage-status')).toHaveText('Общая оболочка сохранена');
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await openAdopted(page,'Сайт круглого стола').click();
+    await expect(view.getByRole('region',{name:'Canvas WebPage'})).toContainText('Общий Header');
+  } finally{await cleanup(children);}
+});
+
+test('Unified Workspace uses exact owner results with responsive sorting, local favorites and Grid/List',async({page},info)=>{
+  const children:Instance[]=[];
+  try{
+    const server=await start(children,adoptionFlags);
+    await enter(page,server);
+    await createAdopted(page,'Мастерская');
+    await createAdopted(page,'Лекторий');
+    const lib=libraryMain(page);
+    await openAdopted(page,'Мастерская').click();
+    const view=visibleStudio(page);
+    await view.getByRole('button',{name:'Добавить страницу'}).click();
+    await expect(view.getByRole('navigation',{name:'Страницы проекта'}).getByRole('button',{name:'Вторая страница события'})).toHaveAttribute('aria-current','page');
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await lib.getByLabel('Сортировка').selectOption('pages');
+    await expect(lib.locator('.lib-card').first()).toContainText('Мастерская');
+    await expect(lib.locator('.lib-card').first()).toContainText('2 страницы');
+    await lib.getByRole('button',{name:'Действия проекта Мастерская'}).click();
+    await lib.getByRole('button',{name:'В избранное',exact:true}).click();
+    await lib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Избранное',exact:true}).click();
+    await expect(lib.locator('.lib-card')).toHaveCount(1);
+    await lib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Все проекты',exact:true}).click();
+    for(const width of [1440,768,390,320]){
+      await page.setViewportSize({width,height:900});
+      const theme=lib.getByLabel('Тема оболочки');
+      for(const mode of ['light','dark','system']){
+        if(mode==='system') await page.emulateMedia({colorScheme:'dark'});
+        await theme.selectOption(mode);
+        await expect(page.locator('.zs-platform')).toHaveAttribute('data-zarya-scheme',mode==='light'?'light':'dark');
+        await expect.poll(()=>lib.locator('.lib-main').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(0);
+      }
+      await lib.getByRole('button',{name:'Список',exact:true}).click();
+      await expect(lib.locator('.lib-projects')).toHaveClass(/list/);
+      await expect.poll(()=>lib.locator('.lib-main').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(0);
+      await lib.getByRole('button',{name:'Сетка',exact:true}).click();
+      if(width===768||width===390)await evidence(page,info,'unified-library-'+width);
+    }
+    const menuButton=lib.getByRole('button',{name:'Открыть навигацию'});
+    await menuButton.press('Enter');
+    await expect(page.getByRole('dialog',{name:'Навигация'})).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(menuButton).toBeFocused();
+
+    await page.route('**/commands/list-web-page-documents-v1',async route=>{
+      const upstream=await route.fetch();
+      const data=await upstream.json();
+      if(data.result?.kind==='web-page-list')data.result.truncated=true;
+      await route.fulfill({response:upstream,json:data});
+    });
+    await openAdopted(page,'Лекторий').click();
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await expect(lib).toContainText('Показана часть документов');
+    await expect(lib.getByRole('option',{name:'По числу страниц'})).toBeDisabled();
+    await expect(lib.locator('.lib-card').first()).toContainText('Неполная выдача');
+  }finally{await cleanup(children);}
+});
+
+test('Unified Workspace resumes and saves a parked draft beyond the real 32-document list', async ({page},info) => {
+  test.setTimeout(60000);
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,adoptionFlags);
+    await enter(page,server);
+    const lib=libraryMain(page);
+    const view=visibleStudio(page);
+    const openStudios=lib.getByRole('region',{name:'Открытые Studio'});
+    const inspector=view.getByRole('complementary',{name:'Inspector WebPage'});
+    const a='Первый архив';
+    const b='Мастерская с другим вводом';
+    const draftA='Несохранённое название первого архива';
+    const draftB='Независимый черновик мастерской';
+    async function draftHero(value:string) {
+      const layers=view.getByRole('navigation',{name:'Слои страницы'});
+      await layers.getByRole('button',{name:'Hero',exact:true}).click();
+      await inspector.getByLabel(/^Заголовок/).fill(value);
+    }
+    await createAdopted(page,a);
+    await openAdopted(page,a).click();
+    await draftHero(draftA);
+    const initialA=await view.getByTestId('pilot-revision').textContent();
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await lib.getByRole('button',{name:'Действия проекта '+a}).click();
+    await lib.getByRole('button',{name:'В избранное',exact:true}).click();
+
+    let boundedList:unknown;
+    for(const title of [b,'Дополнительный сайт 2','Дополнительный сайт 3','Дополнительный сайт 4']) {
+      await createAdopted(page,title);
+      await openAdopted(page,title).click();
+      if(title===b) await draftHero(draftB);
+      const nav=view.getByRole('navigation',{name:'Страницы проекта'});
+      for(let count=2;count<=8;count++){
+        await nav.getByRole('button',{name:'Добавить страницу'}).click();
+        const newTitle=count===2?'Вторая страница события':'Страница события '+count;
+        await expect(nav.getByRole('button',{name:newTitle,exact:true})).toHaveAttribute('aria-current','page');
+      }
+      if(title===b) {
+        await nav.getByRole('button',{name:title,exact:true}).click();
+        await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue(draftB);
+      }
+      if(title==='Дополнительный сайт 4'){
+        const list=page.waitForResponse(response=>response.url().endsWith('/commands/list-web-page-documents-v1')&&response.ok());
+        await view.getByRole('button',{name:'К Workspace'}).click();
+        boundedList=(await (await list).json()).result;
+      }else await view.getByRole('button',{name:'К Workspace'}).click();
+    }
+
+    expect(boundedList).toMatchObject({truncated:true});
+    const {documents}=boundedList as {documents:{title:string}[]};
+    expect(documents).toHaveLength(32);
+    expect(documents.some(document=>document.title===a)).toBe(false);
+    await expect(lib).toContainText('Показана часть документов');
+    await expect(openAdopted(page,a)).toHaveCount(0);
+    for(const label of ['Избранное','Недавние','Все проекты']){
+      await lib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:label,exact:true}).click();
+      await expect(openAdopted(page,a)).toHaveCount(0);
+      await expect(openStudios.getByRole('button',{name:'Продолжить проект '+a,exact:true})).toBeEnabled();
+    }
+    await lib.getByLabel('Состояние проекта').selectOption('draft');
+    await lib.getByRole('searchbox').fill('Запрос без совпадений');
+    await expect(lib.locator('.lib-card')).toHaveCount(0);
+    const resumeA=openStudios.getByRole('button',{name:'Продолжить проект '+a,exact:true});
+    await expect(resumeA).toHaveAccessibleDescription('Есть правки во вкладке');
+    await evidence(page,info,'resume-outside-bounded-list');
+    await resumeA.press('Enter');
+    await expect(view.getByTestId('pilot-revision')).toHaveText(initialA!);
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue(draftA);
+    await inspector.getByRole('button',{name:'Применить',exact:true}).click();
+    const saved=page.waitForResponse(response=>response.url().endsWith('/commands/save-web-page-v1')&&response.ok());
+    await view.getByRole('button',{name:'Сохранить',exact:true}).click();
+    const {receipt}=(await (await saved).json()).result;
+    expect(receipt.document.revisionId).not.toBe(initialA);
+    await expect(view.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    await expect(view.getByTestId('pilot-digest')).toHaveText(receipt.document.sha256);
+    await view.getByRole('button',{name:'К Workspace'}).click();
+    await expect(lib.getByRole('searchbox')).toHaveValue('Запрос без совпадений');
+    await expect(resumeA).toBeFocused();
+    await openStudios.getByRole('button',{name:'Продолжить проект '+b,exact:true}).press('Enter');
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue(draftB);
+  } finally { await cleanup(children); }
+});
+
+test('Unified Workspace recovers an expired Save without losing either project draft', async ({ page }) => {
+  test.setTimeout(120_000);
+  const pilot = await expiredPilot(adoptionFlags);
+  try {
+    await enter(page, pilot.instance);
+    await createAdopted(page, 'Черновик другого проекта');
+    await createAdopted(page, 'Проект с истёкшим receipt');
+    await openAdopted(page, 'Черновик другого проекта').click();
+    const studio = visibleStudio(page);
+    await edit(page, 'Применённый заголовок другого проекта');
+    await studio.getByRole('button', { name: 'К Workspace' }).click();
+    await openAdopted(page, 'Проект с истёкшим receipt').click();
+    await edit(page, 'Сохранённый на сервере заголовок');
+    let writes = 0;
+    let savedRevision: string | undefined;
+    let committedAt = 0;
+    page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v1')) writes++; });
+    await page.route('**/commands/save-web-page-v1', async route => {
+      const response = await route.fetch({ maxRetries: 0 });
+      expect(response.status()).toBe(200);
+      savedRevision = (await response.json()).result.receipt.document.revisionId;
+      committedAt = performance.now();
+      await route.abort('failed');
+    }, { times: 1 });
+    await studio.getByRole('button', { name: 'Сохранить', exact: true }).click();
+    await expect(studio.getByTestId('storage-status')).toContainText('Исход сохранения неизвестен');
+    const heading = studio.getByRole('complementary', { name: 'Inspector WebPage' }).getByLabel(/^Заголовок/);
+    await heading.fill('Свежий ручной ввод');
+    expect(committedAt).toBeGreaterThan(0);
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, 65_100 - (performance.now() - committedAt))));
+    expect(performance.now() - committedAt).toBeGreaterThanOrEqual(65_000);
+    await pilot.expire();
+    const check = studio.getByRole('button', { name: 'Проверить receipt' });
+    await check.click();
+    await expect(check).toBeDisabled();
+    await studio.getByText('Повторная авторизация', { exact: true }).click();
+    await reauthorize(page, pilot.instance);
+    await expect(check).toBeEnabled();
+    await check.click();
+    await expect(studio.getByTestId('storage-status')).toContainText('Срок проверки receipt истёк');
+    await expect(heading).toHaveValue('Свежий ручной ввод');
+    await expect(studio.getByRole('button', { name: 'Закрыть Studio проекта' })).toBeDisabled();
+    await studio.getByRole('button', { name: 'К моим документам', exact: true }).click();
+    await openAdopted(page, 'Черновик другого проекта').click();
+    await expect(studio.getByTestId('storage-status')).toHaveText('Применено в сессии');
+    await studio.getByRole('button', { name: 'К Workspace' }).click();
+    await libraryMain(page).getByRole('button', { name: 'Продолжить проект Проект с истёкшим receipt' }).click();
+    await expect(heading).toHaveValue('Свежий ручной ввод');
+    const proof = page.waitForResponse(r => r.url().endsWith('/recovery/save-web-page-v1'));
+    await studio.getByRole('button', { name: 'Сверить исходную операцию' }).press('Enter');
+    expect((await (await proof).json()).result).toMatchObject({ kind: 'operation-recovered', receipt: { document: { revisionId: savedRevision } } });
+    await expect(studio.getByText(/Исходная операция подтверждена/)).toBeFocused();
+    await expect(heading).toHaveValue('Свежий ручной ввод');
+    await studio.getByRole('button', { name: 'К моим документам', exact: true }).click();
+    const recovery = libraryMain(page).getByRole('region', { name: 'Правки после истечения receipt' });
+    await recovery.locator('summary').click();
+    const [draft] = JSON.parse(await recovery.getByLabel('Правки для ручного копирования').inputValue());
+    expect(draft.draft.hero.heading).toBe('Свежий ручной ввод');
+    expect(draft.applied.hero.heading).toBe('Сохранённый на сервере заголовок');
+    await openAdopted(page, 'Сохранённый на сервере заголовок').click();
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(savedRevision!);
+    await studio.getByRole('button', { name: 'К Workspace' }).click();
+    await openAdopted(page, 'Черновик другого проекта').click();
+    await expect(studio.getByTestId('storage-status')).toHaveText('Применено в сессии');
+    expect(writes).toBe(1);
+  } finally { await pilot.close(); }
+});
+
 const navigationRead = '/commands/read-web-page-v1';
 const pageA = 'День открытых мастерских';
 const pageB = 'Вторая страница события';
@@ -2328,12 +2867,13 @@ async function openSitePreview(page: Page) {
   return preview;
 }
 
-async function holdNavigationRead(page: Page, documentId: string, failure = false) {
+async function holdNavigationRead(page: Page, documentId: string, failure = false, projectRevisionId?: string) {
   let release = () => {}, started = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
   const dispatched = new Promise<void>(resolve => { started = resolve; });
-  const matches = (request: { url(): string; postDataJSON(): { documentId?: string } }) =>
-    request.url().endsWith(navigationRead) && request.postDataJSON().documentId === documentId;
+  const matches = (request: { url(): string; postDataJSON(): { documentId?: string; revision?: {id:string} } }) =>
+    request.url().endsWith(navigationRead) && request.postDataJSON().documentId === documentId
+    && (!projectRevisionId || request.postDataJSON().revision?.id === projectRevisionId);
   const pattern = '**' + navigationRead;
   let intercepted = false;
   await page.route(pattern, async route => {
@@ -2503,6 +3043,7 @@ test('navigation race: an obsolete session failure cannot replace the result of 
     } finally { late.release(); }
   } finally { await pilot.close(); }
 });
+
 
 const recoveryCreate = 'create-web-page-project-v1';
 const recoveryAddPage = 'add-web-page-document-v1';
@@ -2720,5 +3261,797 @@ for (const authFirst of [false, true]) {
         proof: { operationId: proofResult.operationId, projectId: current.revision.projectId, documentId: lost.documentId, revision: lost.revision },
       }, null, 2));
     } finally { await pilot.close(); }
+  });
+}
+
+
+for (const authFirst of [false, true]) {
+  test(`Unified Workspace keeps Operation Recovery for Create via ${authFirst ? '401 then 410' : '410 then 401'}`, async ({page}, info) => {
+    test.setTimeout(120_000);
+    const pilot = await expiredPilot(adoptionFlags);
+    try {
+      await enter(page, pilot.instance);
+      const unrelated = 'Независимый сайт';
+      const target = 'Проект с потерянным ответом';
+      await createAdopted(page, unrelated);
+      await openAdopted(page, unrelated).click();
+      const studio = visibleStudio(page);
+      const back = studio.getByRole('button', { name: 'К Workspace', exact: true });
+      await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+      const original = await studio.getByLabel('Ссылка на ревизию').inputValue();
+      await edit(page, 'Независимый сайт · новая ревизия');
+      await studio.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+      await expect(studio.getByTestId('storage-status')).toHaveText('Сохранено');
+      await studio.getByRole('button', { name: 'Закрыть Studio проекта' }).click();
+
+      const lib = libraryMain(page);
+      const create = lib.getByRole('button', { name: 'Создать проект', exact: true });
+      await create.first().click();
+      const dialog = page.getByRole('dialog', { name: 'Создать проект' });
+      await dialog.getByLabel('Заголовок первой страницы').fill(target);
+      const lost = await loseCommittedReceipt(page, recoveryCreate, dialog.getByRole('button', { name: 'Создать сайт' }));
+      const elapsed = await lost.waitForDeadline();
+      if (!authFirst) await lost.check(410);
+      await pilot.expire();
+      if (authFirst) {
+        await lost.check(401);
+        await lib.getByText('Повторная авторизация', { exact: true }).click();
+        await reauthorize(page, pilot.instance, 'foreignCode');
+        await expect(lib.getByText('Сессию для этого Workspace подтвердить не удалось.')).toBeVisible();
+        await reauthorize(page, pilot.instance);
+        await expect(lib.getByRole('button', { name: 'Проверить receipt' })).toBeEnabled();
+        await lost.check(410);
+      } else {
+        const card = lib.getByRole('button', {name: /^Открыть проект Независимый сайт/});
+        const denied = page.waitForResponse(r => r.url().endsWith(navigationRead)
+          && r.request().postDataJSON().documentId === JSON.parse(original).documentId && r.status() === 401);
+        await card.click();
+        expect((await denied).status()).toBe(401);
+        await studio.getByText('Повторная авторизация', { exact: true }).click();
+        await reauthorize(page, pilot.instance);
+        const retryOpen = studio.getByRole('button', { name: 'Повторить открытие' });
+        await expect(retryOpen).toBeEnabled();
+        await retryOpen.press('Enter');
+        await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+        await expect(studio.getByLabel('Ссылка на ревизию')).not.toHaveValue(original);
+        await studio.getByRole('button', { name: 'Закрыть Studio проекта' }).click();
+      }
+      await expect(create.first()).toBeDisabled();
+      await lib.getByText('Открыть историческую ревизию', { exact: true }).click();
+      await lib.getByLabel('Ссылка на ревизию').fill(original);
+      await lib.getByRole('button', { name: 'Открыть ревизию', exact: true }).press('Enter');
+      await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(original);
+      await back.click();
+      await expect(create.first()).toBeDisabled();
+      await openAdopted(page, target).click();
+      await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+      const current = JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue());
+      expect(current).toMatchObject({ documentId: lost.documentId, revision: { id: lost.revision } });
+      await back.click();
+      await expect(create.first()).toBeDisabled();
+
+      const verify = lib.getByRole('button', { name: 'Сверить исходную операцию' });
+      const endpoint = '/recovery/' + recoveryCreate;
+      await page.route('**' + endpoint, route => route.fulfill({ status: 503 }), { times: 1 });
+      await verify.press('Enter');
+      await expect(lib.getByText('Не удалось подтвердить исходную операцию. Повторите сверку.')).toBeVisible();
+      await expect(create.first()).toBeDisabled();
+      const result = page.waitForResponse(r => r.url().endsWith(endpoint));
+      await verify.press('Enter');
+      const response = await result;
+      expect(response.status()).toBe(200);
+      expect(response.request().postData()).toBe(lost.commands[0]);
+      expect((await response.json()).result).toMatchObject({ kind:'operation-recovered', receipt: {
+        document: { documentId: lost.documentId }, revision: { projectId:current.revision.projectId, id:lost.revision },
+      } });
+      await expect(lib.getByText(/Исходная операция подтверждена/)).toBeFocused();
+      await page.setViewportSize({width:320,height:800});
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+      await expect(create.first()).toBeEnabled();
+      await expect(openAdopted(page,target)).toHaveCount(1);
+      expect(lost.commands).toHaveLength(1);
+      expect(lost.checks).toEqual(authFirst ? [lost.commands[0], lost.commands[0]] : [lost.commands[0]]);
+      await create.first().press('Enter');
+      await expect(dialog.getByLabel('Заголовок первой страницы')).toHaveValue('');
+      expect(lost.commands).toHaveLength(1);
+      writeFileSync(info.outputPath('workspace-operation-identity.json'), JSON.stringify({
+        elapsed, authFirst, writes:lost.commands.length, created:1, result:current,
+      }, null, 2));
+    } finally { await pilot.close(); }
+  });
+}
+
+test('Studio resumes an interrupted first open and ignores the obsolete response', async ({page}) => {
+  const children: Instance[] = [];
+  try {
+    await enter(page, await start(children, adoptionFlags));
+    const saved = page.waitForResponse(r => r.url().endsWith('/commands/create-web-page-project-v1'));
+    await createAdopted(page,'Маршруты');
+    const receipt = (await (await saved).json()).result.receipt;
+    await createAdopted(page,'Альбом');
+    await openAdopted(page,'Альбом').click();
+    await edit(page,'Черновик альбома');
+    const studio = visibleStudio(page);
+    await studio.getByRole('button',{name:'К Workspace'}).click();
+    await expect(libraryMain(page).locator('.lib-mini')).toHaveCount(2);
+
+    const writes: string[] = [];
+    page.on('request', r => { if (/\/commands\/(create|add|save)-/.test(r.url())) writes.push(r.url()); });
+    const delayed = await holdNavigationRead(page,receipt.document.documentId,true);
+    await openAdopted(page,'Маршруты').click();
+    await delayed.dispatched;
+    await studio.getByRole('button',{name:'В библиотеку'}).click();
+    await libraryMain(page).getByRole('button',{name:'Продолжить проект Маршруты'}).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    await delayed.finish();
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    await expect(studio.getByRole('button',{name:'Повторить открытие'})).toHaveCount(0);
+    await studio.getByRole('button',{name:'К Workspace'}).click();
+    await openAdopted(page,'Альбом').click();
+    await expect(studio.getByRole('region',{name:'Canvas WebPage'})).toContainText('Черновик альбома');
+    expect(writes).toEqual([]);
+  } finally { await cleanup(children); }
+});
+
+test('Studio restores the pinned Preview route and document after repeated project switches', async ({page}) => {
+  const children: Instance[] = [];
+  try {
+    await enter(page, await start(children, adoptionFlags));
+    await createAdopted(page,'Атлас');
+    await createAdopted(page,'Музей');
+    await openAdopted(page,'Атлас').click();
+    const studio = visibleStudio(page);
+    const nav = studio.getByRole('navigation',{name:'Страницы проекта'});
+    const added = page.waitForResponse(r=>r.url().endsWith('/commands/add-web-page-document-v1'));
+    await nav.getByRole('button',{name:'Добавить страницу'}).click();
+    const target = (await (await added).json()).result.receipt.document;
+    await nav.getByRole('button',{name:'Структура сайта'}).click();
+    const row = studio.getByRole('listitem').filter({has:page.locator('input[value="Вторая страница события"]')});
+    await row.getByLabel('Slug').fill('routes');
+    await studio.getByRole('button',{name:'Сохранить структуру'}).click();
+    await expect(studio.getByTestId('storage-status')).toHaveText('Структура сохранена');
+    await studio.getByRole('button',{name:'Preview сайта',exact:true}).click();
+    const preview = studio.getByRole('region',{name:'Preview сайта'});
+    const pageLink = preview.getByRole('link',{name:pageB,exact:true}).first();
+    if (await pageLink.count()) await pageLink.click();
+    else await preview.getByLabel('Страница Preview').selectOption(target.documentId);
+    const heading = preview.locator('article').getByRole('heading',{name:pageB,exact:true});
+    await expect(heading).toBeVisible();
+    const writes: string[] = [];
+    page.on('request', r=>{ if (/\/commands\/(create|add|save)-/.test(r.url())) writes.push(r.url()); });
+    for (let i=0; i<2; i++) {
+      await studio.getByRole('button',{name:'К Workspace'}).click();
+      await openAdopted(page,'Музей').click();
+      if (i===0) await edit(page,'Черновик музея');
+      await expect(studio.getByRole('region',{name:'Canvas WebPage'})).toContainText('Черновик музея');
+      await studio.getByRole('button',{name:'К Workspace'}).click();
+      await libraryMain(page).getByRole('button',{name:'Продолжить проект Атлас'}).press('Enter');
+      await expect(heading).toBeVisible();
+      await expect(page).toHaveURL(/#\/routes$/);
+    }
+    await preview.getByRole('button',{name:'Редактировать эту страницу'}).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(target.revisionId);
+    expect(JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue()).documentId).toBe(target.documentId);
+    expect(writes).toEqual([]);
+  } finally { await cleanup(children); }
+});
+
+for (const refused of [true,false]) {
+  test('Workspace Create handles 503 '+(refused?'NOT_ADMITTED with retained title':'unknown with explicit reconciliation'), async ({page}) => {
+    const children: Instance[] = [];
+    try {
+      await enter(page, await start(children,adoptionFlags));
+      const library = libraryMain(page);
+      const create = library.getByRole('button',{name:'Создать проект',exact:true}).first();
+      const dialog = page.getByRole('dialog',{name:'Создать проект'});
+      const title = 'Мастерская реставрации';
+      let writes = 0;
+      const endpoint = '/commands/create-web-page-project-v1';
+      page.on('request', r=>{ if(r.url().endsWith(endpoint)) writes++; });
+      await page.route('**'+endpoint,async route=>{
+        if (!refused) expect((await route.fetch({maxRetries:0})).ok()).toBe(true);
+        await route.fulfill({status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_CAPACITY',outcome:refused?'NOT_ADMITTED':'UNKNOWN_OUTCOME'}});
+      },{times:1});
+      await create.click();
+      await dialog.getByLabel('Заголовок первой страницы').fill(title);
+      await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+      if (refused) {
+        await expect(library.getByTestId('storage-status')).toContainText('Проект не создан');
+        await create.press('Enter');
+        await expect(dialog.getByLabel('Заголовок первой страницы')).toHaveValue(title);
+        await expect(dialog.getByLabel('Заголовок первой страницы')).toBeFocused();
+        await expect(dialog.getByRole('status')).toHaveCount(0);
+        expect(writes).toBe(1);
+        await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+      } else {
+        await expect(create).toBeDisabled();
+        await library.getByRole('button',{name:'Проверить receipt'}).press('Enter');
+        await expect(create).toBeEnabled();
+      }
+      await expect(openAdopted(page,title)).toHaveCount(1);
+      expect(writes).toBe(refused?2:1);
+    } finally { await cleanup(children); }
+  });
+}
+
+test('Studio retries a historical first open after refusal and discards the older successful read', async ({page}) => {
+  const children: Instance[] = [];
+  try {
+    await enter(page,await start(children,adoptionFlags));
+    const creation = page.waitForResponse(r => r.url().endsWith('/commands/create-web-page-project-v1') && r.ok());
+    await createAdopted(page,'Атлас');
+    const revision = (await (await creation).json()).result.receipt.document.revisionId;
+    await openAdopted(page,'Атлас').click();
+    const studio = visibleStudio(page), lib = libraryMain(page);
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    const ref = await studio.getByLabel('Ссылка на ревизию').inputValue();
+    const documentId = JSON.parse(ref).documentId;
+    await edit(page,'Современный атлас');
+    await studio.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await expect(studio.getByTestId('storage-status')).toHaveText('Сохранено');
+    await studio.getByRole('button',{name:'Закрыть Studio проекта'}).click();
+    await expect(lib.locator('.lib-mini')).toHaveCount(1);
+    const late = await holdNavigationRead(page,documentId,false,JSON.parse(ref).revision.id);
+    await lib.getByText('Открыть историческую ревизию',{exact:true}).click();
+    await lib.getByLabel('Ссылка на ревизию').fill(ref);
+    await lib.getByRole('button',{name:'Открыть ревизию',exact:true}).click();
+    await late.dispatched;
+    await studio.getByRole('button',{name:'В библиотеку'}).click();
+    let refuse = true;
+    await page.route('**'+navigationRead, async route => {
+      if (refuse && late.matches(route.request())) {
+        refuse = false;
+        await route.fulfill({status:503});
+      } else await route.fallback();
+    });
+    await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).click();
+    const retry = studio.getByRole('button',{name:'Повторить открытие'});
+    await expect(retry).toBeEnabled();
+    await late.finish();
+    await expect(retry).toBeEnabled();
+    await expect(studio.getByTestId('pilot-revision')).toHaveCount(0);
+    await retry.press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(revision);
+    await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(ref);
+  } finally { await cleanup(children); }
+});
+
+const studioListPath = '/commands/list-web-page-documents-v1';
+function listBarrier() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
+for (const lateStatus of [503, 200]) {
+  test('Studio document list ignores a parked read ending in ' + lateStatus, async ({page,browser},info)=>{
+    const children:Instance[]=[];
+    const started=listBarrier(), release=listBarrier(), consumed=listBarrier();
+    const marker = 'x-zarya-playwright-list';
+    let readback: {status:number; truncated?:boolean; activeProjectId:string|null} | undefined;
+    try {
+      const server=await start(children,adoptionFlags);
+      const setup=await browser.newPage();
+      await enter(setup,server);
+      await expect(libraryMain(setup).getByRole('heading', {name:'Пока нет проектов'})).toBeVisible();
+      const seedResponse = setup.waitForResponse(r => r.url().endsWith(studioListPath) && r.status() === 200);
+      await createAdopted(setup,'Архив маршрутов');
+      const snapshot = await (await seedResponse).json();
+      if(lateStatus===200) await createAdopted(setup,'Маршруты другого проекта');
+      await openAdopted(setup,'Архив маршрутов').click();
+      await expect(visibleStudio(setup).getByTestId('pilot-revision')).not.toBeEmpty();
+      const locator=await visibleStudio(setup).getByLabel('Ссылка на ревизию').inputValue();
+      const original=await visibleStudio(setup).getByTestId('pilot-revision').textContent();
+      await setup.close();
+      let reads=0, writes=0;
+      page.on('request',r=>{if(/\/commands\/(create|save|add)-/.test(r.url()))writes++;});
+      const refusal={status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_QUEUE',outcome:'UNKNOWN_OUTCOME'}};
+      await page.exposeFunction('releaseParkedList', async () => {
+        started.release();
+        await release.ready;
+      });
+      await page.exposeFunction('ackParkedList', (result: NonNullable<typeof readback>) => {
+        readback = result;
+        consumed.release();
+      });
+      // Hold the completed browser response at the fetch boundary. Connection
+      // timing and the six-second fetch timer cannot swallow the delayed reply.
+      await page.addInitScript(probeHeader => {
+        const fixture = window as unknown as {
+          releaseParkedList: () => Promise<void>;
+          ackParkedList: (result: {status:number; truncated?:boolean; activeProjectId:string|null}) => Promise<void>;
+        };
+        const fetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const wire = await fetch(input, init);
+          if (wire.headers.get(probeHeader) !== 'parked') return wire;
+          const body = await wire.text();
+          await fixture.releaseParkedList();
+          const response = new Response(body, {status:wire.status, headers:wire.headers});
+          const json = response.json.bind(response);
+          response.json = async () => {
+            const payload = await json();
+            await fixture.ackParkedList({
+              status:response.status, truncated:payload.result?.truncated,
+              activeProjectId:document.querySelector('[data-library-session]:not([hidden])')?.getAttribute('data-library-session') ?? null,
+            });
+            return payload;
+          };
+          return response;
+        };
+      },marker);
+      await page.route('**'+studioListPath,async route=>{
+        const order=++reads;
+        if(order===1) return route.fulfill(refusal);
+        if(order===2) {
+          const headers = {[marker]:'parked'};
+          return lateStatus===503 ? route.fulfill({...refusal,headers}) : route.fulfill({
+            status:200, headers, json:{...snapshot,result:{...snapshot.result,truncated:true}},
+          });
+        }
+        return route.continue();
+      });
+      await enter(page,server);
+      const lib=libraryMain(page), studio=visibleStudio(page);
+      await expect(lib.getByRole('alert')).toContainText('Не удалось загрузить библиотеку');
+      await lib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Мои проекты',exact:true}).click();
+      await lib.getByText('Открыть историческую ревизию',{exact:true}).click();
+      await lib.getByLabel('Ссылка на ревизию').fill(locator);
+      await lib.getByRole('button',{name:'Открыть ревизию',exact:true}).press('Enter');
+      await started.ready;
+      await studio.getByRole('button',{name:/^(В библиотеку|К Workspace)$/}).press('Enter');
+      await expect(openAdopted(page,'Архив маршрутов')).toBeVisible();
+      await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).press('Enter');
+      await expect(studio.getByTestId('pilot-revision')).toHaveText(original!);
+      await edit(page,'Применённый черновик проверки');
+      await studio.getByLabel(/^Основной текст/).fill('Неприменённый черновик проверки');
+      const structure=studio.getByRole('button',{name:'Структура сайта',exact:true});
+      await structure.press('Enter');
+      const save=studio.getByRole('button',{name:'Сохранить структуру'});
+      await expect(save).toBeEnabled();
+      if(lateStatus===200){
+        await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+        await openAdopted(page,'Маршруты другого проекта').press('Enter');
+        await expect(studio.getByTestId('pilot-revision')).not.toHaveText(original!);
+        await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+        await studio.getByRole('button',{name:'Структура сайта',exact:true}).press('Enter');
+        await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Маршруты другого проекта');
+        await expect(save).toBeEnabled();
+      }
+      const activeProjectId = await studio.getAttribute('data-library-session');
+      const originalProjectId = JSON.parse(locator).revision.projectId;
+      expect(activeProjectId).toBeTruthy();
+      if (lateStatus===200) expect(activeProjectId).not.toBe(originalProjectId);
+      else expect(activeProjectId).toBe(originalProjectId);
+      release.release();
+      await consumed.ready;
+      expect(readback).toMatchObject({status:lateStatus,activeProjectId});
+      if (lateStatus===200) expect(readback?.truncated).toBe(true);
+      await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+      await expect(save).toBeEnabled();
+      await expect(studio).toHaveAttribute('data-library-session',activeProjectId!);
+      if(lateStatus===200){
+        await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Маршруты другого проекта');
+        await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+        await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).press('Enter');
+        await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Архив маршрутов');
+        await expect(save).toBeEnabled();
+      }
+      const enabledBeforeReturn=await save.isEnabled();
+      await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+      await expect(openAdopted(page,'Архив маршрутов')).toBeVisible();
+      await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).press('Enter');
+      const enabledAfterReturn=await save.isEnabled();
+      writeFileSync(info.outputPath('document-list.json'),JSON.stringify({reads,writes,lateStatus,readback,activeProjectId,originalProjectId,switchedProjectBeforeReply:lateStatus===200,enabledBeforeReturn,enabledAfterReturn},null,2));
+      await evidence(page,info,'document-list-'+lateStatus);
+      await expect(save).toBeEnabled();
+      await studio.getByRole('button',{name:'Вернуться в Editor'}).press('Enter');
+      await expect(studio.getByTestId('pilot-revision')).toHaveText(original!);
+      await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(locator);
+      await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый черновик проверки');
+      await expect(studio.getByLabel(/^Заголовок/)).toHaveValue('Применённый черновик проверки');
+      expect(writes).toBe(0);
+    } finally {release.release();await cleanup(children);}
+  });
+}
+
+test('Studio retries list errors without sharing drafts or relabelling a historical pin', async ({page,browser},info) => {
+  const children:Instance[]=[];
+  const retryStarted=listBarrier(), settleRetry=listBarrier();
+  try {
+    const server=await start(children,adoptionFlags);
+    const setup=await browser.newPage();
+    await enter(setup,server);
+    await createAdopted(setup,'Каталог проверки');
+    await createAdopted(setup,'Независимая Studio');
+    await openAdopted(setup,'Каталог проверки').click();
+    const builder=visibleStudio(setup);
+    await expect(builder.getByTestId('pilot-revision')).not.toBeEmpty();
+    const oldLocator=await builder.getByLabel('Ссылка на ревизию').inputValue();
+    await edit(setup,'Каталог · актуальная версия');
+    await builder.getByRole('button',{name:'Сохранить',exact:true}).press('Enter');
+    await expect(builder.getByTestId('storage-status')).toHaveText('Сохранено');
+    const currentLocator=await builder.getByLabel('Ссылка на ревизию').inputValue();
+    expect(currentLocator).not.toBe(oldLocator);
+    await setup.close();
+
+    let calls=0, writes=0;
+    const failures={status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_QUEUE',outcome:'UNKNOWN_OUTCOME'}};
+    page.on('request',r=>{if(/\/commands\/(create|save|add)-/.test(r.url()))writes++;});
+    await page.route('**'+studioListPath,async route=>{
+      const order=++calls;
+      if(order<=2) return route.fulfill(failures);
+      if(order===3){
+        retryStarted.release();
+        await settleRetry.ready;
+        return route.fulfill(failures);
+      }
+      return route.continue();
+    });
+    await enter(page,server);
+    const lib=libraryMain(page), studio=visibleStudio(page);
+    await expect(lib.getByRole('alert')).toContainText('Не удалось загрузить библиотеку');
+    await lib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Мои проекты',exact:true}).click();
+    async function openLocator(value:string) {
+      const field=lib.getByLabel('Ссылка на ревизию');
+      if(!await field.isVisible()) await lib.getByText('Открыть историческую ревизию',{exact:true}).click();
+      await field.fill(value);
+      await lib.getByRole('button',{name:'Открыть ревизию',exact:true}).press('Enter');
+      await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(value);
+    }
+    await openLocator(currentLocator);
+    await edit(page,'Локальный заголовок каталога');
+    await studio.getByLabel(/^Основной текст/).fill('Локальный текст каталога');
+    await studio.getByRole('button',{name:'Структура сайта',exact:true}).press('Enter');
+    const save=studio.getByRole('button',{name:'Сохранить структуру'});
+    const retry=studio.getByRole('button',{name:'Повторить чтение списка страниц'});
+    const message=studio.getByRole('alert').filter({hasText:'Не удалось загрузить список страниц этой Studio.'});
+    await expect(message).toBeVisible();
+    await expect(save).toBeDisabled();
+    await retry.press('Enter');
+    await retryStarted.ready;
+    await expect(studio.getByRole('status').filter({hasText:'Загружаем список страниц этой Studio'})).toBeVisible();
+    await expect(retry).toHaveAttribute('aria-disabled','true');
+    await expect(retry).toBeFocused();
+    await expect(save).toBeDisabled();
+    await evidence(page,info,'list-loading');
+    settleRetry.release();
+    await expect(message).toBeVisible();
+    await expect(save).toBeDisabled();
+    await expect(retry).toBeFocused();
+    await evidence(page,info,'list-error-retry-focused');
+    await page.keyboard.press('Enter');
+    await expect(studio.getByText('Список страниц этой Studio загружен.',{exact:true})).toBeVisible();
+    await expect(retry).toBeFocused();
+    await expect(save).toBeEnabled();
+    await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Каталог · актуальная версия');
+    await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveCount(1);
+    await evidence(page,info,'list-confirmed');
+
+    await studio.getByRole('button',{name:'Вернуться в Editor'}).press('Enter');
+    await expect(studio.getByLabel(/^Заголовок/)).toHaveValue('Локальный заголовок каталога');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Локальный текст каталога');
+    await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+    await openAdopted(page,'Независимая Studio').press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    await edit(page,'Черновик соседнего проекта');
+    await studio.getByRole('button',{name:'Структура сайта',exact:true}).press('Enter');
+    await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveValue('Независимая Studio');
+    await expect(studio.getByRole('textbox',{name:'Название',exact:true})).toHaveCount(1);
+
+    await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+    await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).press('Enter');
+    await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(currentLocator);
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Локальный текст каталога');
+    await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+    const historical=await browser.newPage();
+    await enter(historical,server);
+    await expect(openAdopted(historical,'Каталог · актуальная версия')).toBeVisible();
+    const pastLib=libraryMain(historical), pastStudio=visibleStudio(historical);
+    await pastLib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Мои проекты',exact:true}).press('Enter');
+    await pastLib.getByText('Открыть историческую ревизию',{exact:true}).click();
+    await pastLib.getByLabel('Ссылка на ревизию').fill(oldLocator);
+    await pastLib.getByRole('button',{name:'Открыть ревизию',exact:true}).press('Enter');
+    await expect(pastStudio.getByLabel('Ссылка на ревизию')).toHaveValue(oldLocator);
+    await pastStudio.getByRole('button',{name:'Структура сайта',exact:true}).press('Enter');
+    await expect(pastStudio.getByText(/Список подтверждённых страниц неполный/)).toBeVisible();
+    await expect(pastStudio.getByRole('button',{name:'Сохранить структуру'})).toBeDisabled();
+    await pastStudio.getByRole('button',{name:'Вернуться в Editor'}).press('Enter');
+    await expect(pastStudio.getByLabel('Ссылка на ревизию')).toHaveValue(oldLocator);
+    await historical.close();
+    expect(writes).toBe(0);
+    writeFileSync(info.outputPath('document-list-retry.json'),JSON.stringify({calls,writes,repeat503:true,saveAfterConfirmation:true,focusPreserved:true,isolatedDrafts:true,historicalPinPreserved:true},null,2));
+  } finally {settleRetry.release();await cleanup(children);}
+});
+
+const createRecoveryNotice = 'Название сохранено. Продолжите создание проекта';
+
+async function createFocusSnapshot(page: Page) {
+  return page.evaluate(() => {
+    const element = document.activeElement;
+    const style = element && getComputedStyle(element);
+    return { tag:element?.tagName, label:element?.getAttribute('aria-label'), visible:element?.matches(':focus-visible'),
+      outlineStyle:style?.outlineStyle, outlineWidth:style?.outlineWidth, outlineColor:style?.outlineColor };
+  });
+}
+for (const width of [1440, 390, 320]) {
+  for (const [theme, mode] of [['Светлая','light'],['Тёмная','dark'],['Системная','system']] as const) {
+    test(`Create recovery focus after real 401 on ${width} px in ${mode}`, async ({page, browser}, info) => {
+      await page.setViewportSize({width,height:900});
+      await page.emulateMedia({reducedMotion:'reduce',colorScheme:mode==='system'?'dark':'light'});
+      const pilot = await expiredPilot(adoptionFlags);
+      try {
+        await enter(page, pilot.instance);
+        const library = libraryMain(page);
+        await expect(library.getByRole('heading', {name:'Пока нет проектов'})).toBeVisible();
+        await library.getByRole('combobox',{name:'Тема оболочки'}).selectOption({label:theme});
+        const create = library.getByRole('button', {name:'Создать проект', exact:true}).first();
+        const dialog = page.getByRole('dialog', {name:'Создать проект'});
+        const title = dialog.getByLabel('Заголовок первой страницы');
+        const text = '  Городская библиотека — осень · 😀  ';
+        const endpoint = '/commands/' + recoveryCreate;
+        const commands: string[] = [];
+        page.on('request', request => {
+          if (request.url().endsWith(endpoint)) commands.push(request.postData()!);
+        });
+        await create.press('Enter');
+        await expect(title).toBeFocused();
+        const initialFocus=await createFocusSnapshot(page);
+        await title.fill(text);
+        await pilot.expire();
+        const first = page.waitForResponse(response => response.url().endsWith(endpoint));
+        await dialog.getByRole('button', {name:'Создать сайт'}).press('Enter');
+        const refusal = await first;
+        expect(refusal.status()).toBe(401);
+        expect(await refusal.json()).toMatchObject({error:'C_SESSION', outcome:'NOT_ADMITTED'});
+        expect(commands).toHaveLength(1);
+        await expect(create).toBeDisabled();
+
+        const observer = await browser.newPage();
+        await enter(observer, pilot.instance);
+        await expect(libraryMain(observer).getByText('Пока нет проектов')).toBeVisible();
+        await observer.close();
+
+        const auth = library.getByText('Повторная авторизация', {exact:true});
+        await expect(auth).toBeFocused();
+        const authFocus=await createFocusSnapshot(page);
+        await auth.press('Enter');
+        await reauthorize(page, pilot.instance, 'foreignCode');
+        await expect(library.getByText('Сессию для этого Workspace подтвердить не удалось.')).toBeVisible();
+        await expect(create).toBeDisabled();
+        await expect(dialog).not.toBeVisible();
+        await expect(page.getByText(createRecoveryNotice,{exact:true})).toHaveCount(0);
+        await pilot.expire(); // Issue a fresh one-use claim for a separate account tab.
+        const foreign = await browser.newPage();
+        await enter(foreign, pilot.instance, 'foreignCode');
+        await libraryMain(foreign).getByRole('button', {name:'Создать проект', exact:true}).first().press('Enter');
+        await expect(foreign.getByLabel('Заголовок первой страницы')).toHaveValue('');
+        await foreign.close();
+        const passwordFocus=[];
+        for (let attempt=0; attempt<2; attempt++) {
+          const refusedLogin=page.waitForResponse(r=>r.url().endsWith('/session/dev-password'));
+          await submitPassword(page, 'Обновить сессию', 'synthetic-wrong-test-passphrase');
+          expect((await refusedLogin).status()).toBe(401);
+          await expect(library.getByRole('alert').filter({hasText:'Пароль не подошёл'})).toBeVisible();
+          await expect(create).toBeDisabled();
+          await expect(library.getByLabel('Пароль',{exact:true})).toBeFocused();
+          passwordFocus.push(await createFocusSnapshot(page));
+        }
+        await reauthorize(page, pilot.instance);
+        await expect(dialog).toBeVisible();
+        await expect(title).toHaveValue(text);
+        await expect(title).toBeFocused();
+        await expect(title).toHaveAccessibleName('Заголовок первой страницы');
+        await expect(title).toHaveAccessibleDescription(createRecoveryNotice);
+        await expect(dialog.getByRole('status')).toHaveText(createRecoveryNotice);
+        const focus=await createFocusSnapshot(page);
+        expect(focus).toMatchObject({tag:'INPUT',visible:true,outlineStyle:'solid'});
+        expect(parseFloat(focus.outlineWidth!)).toBeGreaterThanOrEqual(2);
+        expect(focus.outlineColor).not.toBe('rgba(0, 0, 0, 0)');
+        const modalFits=await dialog.evaluate(el=>{
+          const active=document.activeElement as HTMLElement;
+          const style=getComputedStyle(active);
+          const outline=parseFloat(style.outlineWidth)+parseFloat(style.outlineOffset);
+          const rect=active.getBoundingClientRect();
+          const bounds=el.getBoundingClientRect();
+          return el.scrollWidth<=el.clientWidth
+            && rect.left-outline>=bounds.left && rect.right+outline<=bounds.right;
+        });
+        expect(modalFits).toBe(true);
+        await expect(dialog.getByRole('button',{name:'Отмена',exact:true})).toBeEnabled();
+        expect(commands).toHaveLength(1);
+        const restored = await title.inputValue();
+        writeFileSync(info.outputPath('create-draft-before-retry.json'), JSON.stringify({
+          width, mode, initialFocus, authFocus, passwordFocus, focus, modalFits,
+          status:refusal.status(), writes:commands.length, restored, expected:text, projectsAfterRefusal:0,
+        }, null, 2));
+        await evidence(page,info,'create-draft-after-reauth');
+        const submit=dialog.getByRole('button',{name:'Создать сайт'});
+        await page.keyboard.press('Tab');
+        await expect(submit).toBeFocused();
+        await page.keyboard.press('Shift+Tab');
+        await expect(title).toBeFocused();
+        expect(commands).toHaveLength(1);
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('Enter');
+        await expect(openAdopted(page,text.trim())).toHaveCount(1);
+        await expect(library.getByRole('heading',{name:'Мои проекты'})).toBeFocused();
+        const successFocus=await createFocusSnapshot(page);
+        expect(commands).toHaveLength(2);
+        expect(JSON.parse(commands[1]).idempotencyKey).not.toBe(JSON.parse(commands[0]).idempotencyKey);
+        await create.press('Enter');
+        await expect(title).toHaveValue('');
+        expect(commands).toHaveLength(2);
+        writeFileSync(info.outputPath('create-draft-result.json'), JSON.stringify({
+          width, mode, successFocus, firstStatus:refusal.status(), writesBeforeExplicitRetry:1, totalWrites:commands.length,
+          restored, projectsAfterRefusal:0, confirmedProjects:1, foreignFormEmpty:true,
+          failedReauthAttempts:2, createDraftCleared:true,
+        }, null, 2));
+      } finally { await pilot.close(); }
+    });
+  }
+}
+
+test('Create draft survives authentication required by a background list read', async ({page}) => {
+  const pilot = await expiredPilot(adoptionFlags);
+  const started=listBarrier(), release=listBarrier();
+  try {
+    let writes=0;
+    page.on('request', request=>{if(request.url().endsWith('/commands/'+recoveryCreate)) writes++;});
+    await page.route('**'+studioListPath, async route=>{
+      started.release();
+      await release.ready;
+      await route.continue();
+    },{times:1});
+    await enter(page,pilot.instance);
+    await started.ready;
+    const library=libraryMain(page);
+    const dialog=page.getByRole('dialog',{name:'Создать проект'});
+    await library.getByRole('button',{name:'Создать проект',exact:true}).first().press('Enter');
+    const title=dialog.getByLabel('Заголовок первой страницы');
+    await title.fill('Полевой архив · 😀');
+    await pilot.expire();
+    const denied=page.waitForResponse(r=>r.url().endsWith(studioListPath)&&r.status()===401);
+    release.release();
+    await denied;
+    await expect(dialog).not.toBeVisible();
+    await library.getByText('Повторная авторизация',{exact:true}).press('Enter');
+    await reauthorize(page,pilot.instance);
+    await expect(title).toHaveValue('Полевой архив · 😀');
+    expect(writes).toBe(0);
+  } finally {release.release();await pilot.close();}
+});
+
+test('Create draft retains unknown 401 until the original operation is reconciled', async ({page},info) => {
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,adoptionFlags);
+    await enter(page,server);
+    const library=libraryMain(page);
+    await expect(library.getByRole('heading',{name:'Пока нет проектов'})).toBeVisible();
+    const create=library.getByRole('button',{name:'Создать проект',exact:true}).first();
+    const dialog=page.getByRole('dialog',{name:'Создать проект'});
+    const name='Уцелевший проект';
+    const writes:(string|null)[]=[];
+    const command='/commands/'+recoveryCreate;
+    const status='/status/'+recoveryCreate;
+    page.on('request',request=>{if(request.url().endsWith(command)) writes.push(request.postData());});
+    await page.route('**'+command,async route=>{
+      const committed=await route.fetch({maxRetries:0});
+      expect(committed.status()).toBe(200);
+      expect((await committed.json()).result.kind).toBe('committed');
+      await route.fulfill({status:401,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_SESSION',outcome:'UNKNOWN_OUTCOME'}});
+    },{times:1});
+    await create.press('Enter');
+    await dialog.getByLabel('Заголовок первой страницы').fill(name);
+    await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+    await library.getByText('Повторная авторизация',{exact:true}).press('Enter');
+    await reauthorize(page,server);
+    await expect(openAdopted(page,name)).toHaveCount(1);
+    await expect(create).toBeDisabled();
+    await expect(dialog).not.toBeVisible();
+    await expect(page.getByText(createRecoveryNotice,{exact:true})).toHaveCount(0);
+    const receipt=page.waitForResponse(r=>r.url().endsWith(status));
+    await library.getByRole('button',{name:'Проверить receipt'}).press('Enter');
+    const read=await receipt;
+    expect(read.status()).toBe(200);
+    expect(read.request().postData()).toBe(writes[0]);
+    await expect(create).toBeEnabled();
+    await create.press('Enter');
+    await expect(dialog.getByLabel('Заголовок первой страницы')).toHaveValue('');
+    expect(writes).toHaveLength(1);
+    writeFileSync(info.outputPath('unknown-401.json'),JSON.stringify({
+      admission:'UNKNOWN_OUTCOME', receiptStatus:read.status(), originalCommandReconciled:true,
+      writes:writes.length, projects:1, createDraftCleared:true,
+    },null,2));
+  } finally {await cleanup(children);}
+});
+
+test('Create draft cancels explicitly and a commit leaves the other Studio draft intact', async ({page}) => {
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,adoptionFlags);
+    await enter(page,server);
+    await createAdopted(page,'Существующий сайт');
+    await openAdopted(page,'Существующий сайт').press('Enter');
+    const studio=visibleStudio(page);
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    await edit(page,'Локальный заголовок другого сайта');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст другого сайта');
+    await studio.getByRole('button',{name:'К Workspace',exact:true}).press('Enter');
+    const library=libraryMain(page);
+    await expect(openAdopted(page,'Существующий сайт')).toBeFocused();
+    const create=library.getByRole('button',{name:'Создать проект',exact:true}).first();
+    const dialog=page.getByRole('dialog',{name:'Создать проект'});
+    const title=dialog.getByLabel('Заголовок первой страницы');
+    let writes=0;
+    page.on('request',request=>{if(/\/commands\/(create|save|add)-/.test(request.url())) writes++;});
+    await create.press('Enter');
+    await title.fill('Название для отмены');
+    await page.keyboard.press('Escape');
+    await expect(dialog).not.toBeVisible();
+    await expect(create).toBeFocused();
+    expect(writes).toBe(0);
+    await create.press('Enter');
+    await expect(title).toHaveValue('');
+    await title.fill('Второй сайт');
+    await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+    await expect(openAdopted(page,'Второй сайт')).toHaveCount(1);
+    await create.press('Enter');
+    await expect(title).toHaveValue('');
+    await dialog.getByRole('button',{name:'Отмена',exact:true}).press('Enter');
+    await library.getByRole('button',{name:'Продолжить проект Существующий сайт'}).press('Enter');
+    await expect(studio.getByLabel(/^Заголовок/)).toHaveValue('Локальный заголовок другого сайта');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст другого сайта');
+    expect(writes).toBe(1);
+  } finally {await cleanup(children);}
+});
+
+for(const via of ['Escape','Отмена']) {
+  test('Create recovery returns focus to the next valid launcher after '+via,async ({page},info)=>{
+    const pilot=await expiredPilot(adoptionFlags);
+    try {
+      await page.setViewportSize({width:390,height:900});
+      await enter(page,pilot.instance);
+      const lib=libraryMain(page);
+      await expect(lib.getByRole('heading',{name:'Пока нет проектов'})).toBeVisible();
+      const launchers=lib.getByRole('button',{name:'Создать проект',exact:true});
+      const header=launchers.first();
+      const original=launchers.last();
+      const dialog=page.getByRole('dialog',{name:'Создать проект'});
+      const title=dialog.getByLabel('Заголовок первой страницы');
+      let writes=0;
+      page.on('request',req=>{if(req.url().endsWith('/commands/'+recoveryCreate)) writes++;});
+      await original.press('Enter');
+      await expect(title).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(original).toBeFocused();
+      await original.press('Enter');
+      await title.fill('Архив с отменой · 😀');
+      await pilot.expire();
+      const rejected=page.waitForResponse(r=>r.url().endsWith('/commands/'+recoveryCreate));
+      await dialog.getByRole('button',{name:'Создать сайт'}).press('Enter');
+      expect(await (await rejected).json()).toMatchObject({error:'C_SESSION',outcome:'NOT_ADMITTED'});
+      // The next successful list read replaces the empty-state launcher with a card.
+      const owner=await page.context().browser()!.newPage();
+      await enter(owner,pilot.instance);
+      await createAdopted(owner,'Независимый проект');
+      await owner.close();
+      await lib.getByText('Повторная авторизация',{exact:true}).press('Enter');
+      await reauthorize(page,pilot.instance);
+      await expect(title).toBeFocused();
+      await expect(title).toHaveAccessibleDescription(createRecoveryNotice);
+      await expect(launchers).toHaveCount(1);
+      if(via==='Escape') await page.keyboard.press('Escape');
+      else await dialog.getByRole('button',{name:'Отмена',exact:true}).press('Enter');
+      await expect(dialog).not.toBeVisible();
+      await expect(header).toBeFocused();
+      const focus=await createFocusSnapshot(page);
+      await header.press('Enter');
+      await expect(title).toHaveValue('');
+      await expect(dialog.getByRole('status')).toHaveCount(0);
+      expect(writes).toBe(1);
+      writeFileSync(info.outputPath('cancel-focus.json'),JSON.stringify({via,focus,writes},null,2));
+    } finally {await pilot.close();}
   });
 }
