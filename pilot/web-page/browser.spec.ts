@@ -5125,7 +5125,7 @@ test('AI Budget status shows a scoped held reserve and a verified no-charge rele
       const chat = page.getByRole('dialog', { name: 'AI Chat' });
       await open.press('Enter');
       await expect(chat.getByRole('status')).toContainText('Удерживается резерв: 6 тест. ед.');
-      await expect(chat).toContainText('Резерв сейчас недоступен.');
+      await expect(chat).toContainText('Доступность уточняется.');
       const submit = chat.getByRole('button', { name: 'Получить предложение' });
       await expect(submit).toBeDisabled();
       expect(ledger.settle(admission.attempt, { ...admission.attempt, units: 0 })).toBe(true);
@@ -5184,3 +5184,80 @@ for (const width of [1440, 390, 320]) {
     });
   }
 }
+
+test('AI Budget withholds stale availability after a lost second reply until verified status', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const pilot = await start(children, [...safeFlags, '--ai-budget-fake']);
+    await enter(page, pilot);
+    const project = 'Синтетическая проверка доступности резерва';
+    await libraryCreate(page, project);
+    await openLibraryProject(page, project);
+    const revision = await page.getByTestId('pilot-revision').textContent();
+    let proposals = 0, writes = 0, statusRequests = 0;
+    page.on('request', request => {
+      if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) proposals++;
+      if (request.url().endsWith(HEADING_BUDGET_STATUS_ROUTE)) statusRequests++;
+      if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+    });
+    await page.getByRole('button', { name: 'AI Chat', exact: true }).click();
+    const chat = page.getByRole('dialog', { name: 'AI Chat' });
+    const submit = chat.getByRole('button', { name: 'Получить предложение' });
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    await submit.click();
+    await expect(chat.getByRole('status')).toContainText('Списано: 3 тест. ед.');
+    await expect(chat.getByText('Необходимый резерв: 6 тест. ед. Резерв доступен.', { exact: true })).toBeVisible();
+    const ledger = new DatabaseSync(join(dirname(pilot.info.state), 'ai-budget.sqlite'), { readOnly: true });
+    try {
+      const pool = ledger.prepare(`SELECT cap, cap-(SELECT sum(coalesce(charged,reserved)) FROM attempts) AS remaining
+        FROM policy`).get();
+      expect(pool).toEqual({ cap: 10, remaining: 7 });
+      await info.attach('shared-pool-direct-ledger-read', { body: JSON.stringify(pool), contentType: 'application/json' });
+    } finally { ledger.close(); }
+    await chat.getByRole('button', { name: 'Подготовить новый запрос' }).click();
+    let lostBudget: unknown;
+    await page.route('**/proposals/hero-heading-v1', async route => {
+      const completed = await route.fetch({ maxRetries: 0 });
+      expect(completed.status()).toBe(200);
+      lostBudget = (await completed.json()).budget;
+      await route.abort('failed');
+    }, { times: 1 });
+    await submit.click();
+    await expect(chat.getByRole('status')).toContainText('Исход запроса уточняется');
+    expect(lostBudget).toEqual({
+      status: { state: 'SETTLED', units: 3 },
+      quote: { reserveUnits: 6, reserveAvailable: false, heldUnits: 0 },
+    });
+    const beforeReconciliation = await chat.innerText();
+    await info.attach('availability-before-reconciliation', {
+      contentType: 'application/json',
+      body: JSON.stringify({ ui: beforeReconciliation, committedBudget: lostBudget, proposals, statusRequests, writes }),
+    });
+    await evidence(page, info, 'ai-budget-lost-second-reply');
+    await budgetCounters(pilot.info.state, writes, info, 2);
+    expect(beforeReconciliation).toContain('Доступность уточняется.');
+    expect(beforeReconciliation).not.toContain('Резерв доступен.');
+    expect(beforeReconciliation).not.toContain('Резерв сейчас недоступен.');
+    await expect(submit).toHaveAttribute('aria-disabled', 'true');
+
+    // A temporary read error supplies no fresh availability.
+    await page.route('**/proposals/hero-heading-status-v1', route => route.fulfill({ status: 503 }), { times: 1 });
+    const statusButton = chat.getByRole('button', { name: 'Проверить статус' });
+    await statusButton.press('Enter');
+    await expect(chat.getByRole('status')).toContainText('Статус сейчас недоступен.');
+    await expect(chat).toContainText('Доступность уточняется.');
+    expect(proposals).toBe(2);
+
+    await statusButton.press('Enter');
+    await expect(chat.getByRole('status')).toContainText('Списано: 3 тест. ед.');
+    await expect(chat.getByText('Необходимый резерв: 6 тест. ед. Резерв сейчас недоступен.', { exact: true })).toBeVisible();
+    await expect(chat).not.toContainText('Доступность уточняется.');
+    await expect(chat.getByLabel('Запрос')).toBeFocused();
+    expect(statusRequests).toBe(3);
+    expect(proposals).toBe(2);
+    expect(writes).toBe(0);
+    await expect(page.getByTestId('pilot-revision')).toHaveText(revision!);
+    await budgetCounters(pilot.info.state, writes, info, 2);
+    await evidence(page, info, 'ai-budget-second-reply-reconciled');
+  } finally { await cleanup(children); }
+});

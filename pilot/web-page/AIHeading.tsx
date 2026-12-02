@@ -138,6 +138,8 @@ export function AIHeading({ token, pin, before, contract, title, disabled, local
   const [decision, setDecision] = useState('');
   const saveButton = useRef<HTMLButtonElement>(null);
   const diff = proposal?.diff;
+  const availability = busy || phase === 'check' ? 'Доступность уточняется.'
+    : quote?.reserveAvailable ? 'Резерв доступен.' : 'Резерв сейчас недоступен.';
   function close() {
     inFlight.current?.abort();
     inFlight.current = null;
@@ -260,7 +262,7 @@ export function AIHeading({ token, pin, before, contract, title, disabled, local
           <p>Тестовый режим. Предложение касается заголовка сохранённой страницы. Черновик остаётся в редакторе.</p>
         </div>
         {budget && quote && <p id={id + '-budget'}>
-          Необходимый резерв: {quote.reserveUnits} тест. ед. {quote.reserveAvailable ? 'Резерв доступен.' : 'Резерв сейчас недоступен.'}
+          Необходимый резерв: {quote.reserveUnits} тест. ед. {availability}
         </p>}
         <form onSubmit={submit} className="live-ai-form">
           <label htmlFor={id}>Запрос</label>
