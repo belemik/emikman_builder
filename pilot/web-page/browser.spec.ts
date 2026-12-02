@@ -3914,7 +3914,7 @@ test('Studio resumes an interrupted first open and ignores the obsolete response
   } finally { await cleanup(children); }
 });
 
-test('Studio restores the pinned Preview route and document after repeated project switches', async ({page}) => {
+test('Studio restores the pinned Preview route and document after repeated project switches', async ({page},info) => {
   const children: Instance[] = [];
   try {
     await enter(page, await start(children, adoptionFlags));
@@ -3926,6 +3926,8 @@ test('Studio restores the pinned Preview route and document after repeated proje
     const added = page.waitForResponse(r=>r.url().endsWith('/commands/add-web-page-document-v1'));
     await nav.getByRole('button',{name:'Добавить страницу'}).click();
     const target = (await (await added).json()).result.receipt.document;
+    await edit(page,pageB,'Применённый текст атласа');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст атласа');
     await nav.getByRole('button',{name:'Структура сайта'}).click();
     const row = studio.getByRole('listitem').filter({has:page.locator('input[value="Вторая страница события"]')});
     await row.getByLabel('Slug').fill('routes');
@@ -3938,22 +3940,143 @@ test('Studio restores the pinned Preview route and document after repeated proje
     else await preview.getByLabel('Страница Preview').selectOption(target.documentId);
     const heading = preview.locator('article').getByRole('heading',{name:pageB,exact:true});
     await expect(heading).toBeVisible();
+    const atlas = await studio.getAttribute('data-library-session');
+    const attempts: string[] = [];
+    const snapshots = [];
     const writes: string[] = [];
-    page.on('request', r=>{ if (/\/commands\/(create|add|save)-/.test(r.url())) writes.push(r.url()); });
+    page.on('request', r=>{ if (/\/commands\/(apply|create|add|save)-/.test(r.url())) writes.push(r.url()); });
     for (let i=0; i<2; i++) {
       await studio.getByRole('button',{name:'К Workspace'}).click();
       await openAdopted(page,'Музей').click();
       if (i===0) await edit(page,'Черновик музея');
       await expect(studio.getByRole('region',{name:'Canvas WebPage'})).toContainText('Черновик музея');
+      snapshots.push({ project: await studio.getAttribute('data-library-session'), documentRevision: await studio.getByTestId('pilot-revision').textContent(), title: 'Музей', locator: JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue()), digest: await studio.getByTestId('pilot-digest').textContent() });
       await studio.getByRole('button',{name:'К Workspace'}).click();
+      if (i===0) {
+        await page.route('**'+navigationRead,async route=>{
+          if (route.request().postDataJSON().documentId !== target.documentId) return route.fallback();
+          attempts.push(route.request().postData()!);
+          if (attempts.length===1) return route.fulfill({status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_CAPACITY',outcome:'UNKNOWN_OUTCOME'}});
+          await route.fallback();
+        });
+      }
       await libraryMain(page).getByRole('button',{name:'Продолжить проект Атлас'}).press('Enter');
+      await expect(studio).toHaveAttribute('data-library-session',atlas!);
+      if (i===0) {
+        await expect(preview.getByRole('alert')).toContainText('Очередь чтения занята');
+        await expect(preview.getByRole('button',{name:'Редактировать эту страницу'})).toBeDisabled();
+        const retry=preview.getByRole('button',{name:'Повторить загрузку страницы'});
+        await retry.focus();
+        await expect(retry).toBeFocused();
+        expect(await retry.evaluate(el=>el.matches(':focus-visible') && getComputedStyle(el).outlineStyle !== 'none')).toBe(true);
+        expect(attempts).toHaveLength(1);
+        await retry.press('Enter');
+      }
       await expect(heading).toBeVisible();
+      if (i===0) expect(attempts).toEqual([attempts[0],attempts[0]]);
+      snapshots.push({project:atlas, locator:JSON.parse(attempts.at(-1)!), documentRevision:target.revisionId, digest:target.sha256, route:new URL(page.url()).hash});
       await expect(page).toHaveURL(/#\/routes$/);
     }
     await preview.getByRole('button',{name:'Редактировать эту страницу'}).press('Enter');
     await expect(studio.getByTestId('pilot-revision')).toHaveText(target.revisionId);
     expect(JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue()).documentId).toBe(target.documentId);
+    await expect(studio.getByTestId('pilot-digest')).toHaveText(target.sha256);
+    await expect(studio.getByRole('region',{name:'Canvas WebPage'})).toContainText('Применённый текст атласа');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст атласа');
     expect(writes).toEqual([]);
+    writeFileSync(info.outputPath('preview-retry.json'), JSON.stringify({snapshots,writes},null,2));
+  } finally { await cleanup(children); }
+});
+
+for (const transition of ['route', 'session', 'project'] as const) {
+  test('Preview isolates a late read after changing ' + transition, async ({ page }) => {
+    const children: Instance[] = [];
+    let release = () => {};
+    try {
+      const server = await start(children);
+      const { ids, docs } = await navigationSite(page, server, transition === 'project');
+      await openSitePreview(page);
+      const preview = page.getByRole('region', { name: 'Preview сайта' });
+      const edit = preview.getByRole('button', { name: 'Редактировать эту страницу' });
+      const retry = preview.getByRole('button', { name: 'Повторить загрузку страницы' });
+      let blocking = true;
+      let notify = () => {}, complete = () => {};
+      const received = new Promise<void>(resolve => { notify = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const delivered = new Promise<void>(resolve => { complete = resolve; });
+      await page.route('**' + navigationRead, async route => {
+        if (!blocking || route.request().postDataJSON().documentId !== ids[pageB]) return route.fallback();
+        blocking = false;
+        const response = await route.fetch();
+        expect(response.status()).toBe(200);
+        notify();
+        await held;
+        try {
+          if (transition === 'route') await route.fulfill({response});
+          else await route.fulfill({status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_CAPACITY'}});
+        } finally { complete(); }
+      });
+      await preview.getByRole('link', {name:pageB,exact:true}).first().click();
+      await received;
+      await expect(edit).toBeDisabled();
+      if (transition === 'project') {
+        await page.getByRole('button',{name:'К Workspace',exact:true}).click();
+        await docs.getByRole('button',{name:'Другой проект',exact:true}).click();
+        await expect(page.getByRole('heading',{level:1,name:'Другой проект'})).toBeVisible();
+        release();
+        await delivered;
+        const ref = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+        expect(ref.documentId).toBe(ids.other);
+        expect(ref.revision.projectId).toBe(ids.otherProject);
+        await expect(page.getByText('Очередь чтения занята.',{exact:false})).toHaveCount(0);
+        return;
+      }
+      if (transition === 'route') {
+        await preview.getByRole('link', {name:pageC,exact:true}).first().click();
+      } else {
+        await page.getByText('Повторная авторизация',{exact:true}).click();
+        await reauthorize(page,server);
+        await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      }
+      const title = transition === 'route' ? pageC : pageB;
+      const heading = preview.locator('article').getByRole('heading', {name:title,exact:true});
+      await expect(heading).toBeVisible();
+      release();
+      await delivered;
+      await expect(heading).toBeVisible();
+      await expect(retry).toHaveCount(0);
+      await edit.press('Enter');
+      expect(JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue()).documentId).toBe(ids[title]);
+    } finally { release(); await cleanup(children); }
+  });
+}
+
+test('Preview distinguishes an expired session from unverified document bytes', async ({page}) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids } = await navigationSite(page,server);
+    await openSitePreview(page);
+    const preview = page.getByRole('region',{name:'Preview сайта'});
+    const edit = preview.getByRole('button',{name:'Редактировать эту страницу'});
+    let attempts = 0;
+    await page.route('**'+navigationRead,async route=>{
+      if (route.request().postDataJSON().documentId !== ids[pageB]) return route.fallback();
+      if (++attempts === 1) return route.fulfill({status:401,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_SESSION'}});
+      const response = await route.fetch();
+      const envelope = await response.json();
+      envelope.result.document.sha256 = '0'.repeat(64);
+      await route.fulfill({response,json:envelope});
+    });
+    await preview.getByRole('link',{name:pageB,exact:true}).first().click();
+    await expect(preview.getByRole('alert')).toContainText('Сессия истекла');
+    await expect(edit).toBeDisabled();
+    await page.getByText('Повторная авторизация',{exact:true}).click();
+    await reauthorize(page,server);
+    await expect(preview.getByRole('alert')).toContainText('Не удалось подтвердить содержимое');
+    await expect(edit).toBeDisabled();
+    await expect(preview.getByRole('button',{name:'Повторить загрузку страницы'})).toHaveCount(0);
+    expect(attempts).toBe(2);
   } finally { await cleanup(children); }
 });
 

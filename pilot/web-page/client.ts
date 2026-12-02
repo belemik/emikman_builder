@@ -89,6 +89,8 @@ async function requestCommand(token: string, command: Command, mode: 'commands' 
     throw Error('C_RESULT_UNCONFIRMED');
   }
   if (result && (response.ok || mode !== 'recovery' && (response.status === 409 || response.status === 422))) return result;
+  if (mode === 'commands' && command.op === READ_WEB_PAGE && response.status === 503 && !result
+    && (envelope.error === 'C_CAPACITY' || envelope.error === 'C_QUEUE')) return { kind: 'read-busy' };
   // C_CAPACITY is emitted by acquire() before this request reaches Storage.
   // A full queue on the status endpoint says nothing about the original write.
   if (mode === 'commands' && (command.op === SITE_WRITE || command.op === SHELL_WRITE || isWebPageSave(command.op)) && response.status === 503 && !result

@@ -1183,7 +1183,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   return <>
     {libraryEnabled && workspaceOpen && library}
     <div className="live-studio-host" hidden={libraryEnabled && workspaceOpen}>
-    {projectRevision && activeId && managed?.visible!==false && <SiteStudio selection={previewSelection} onSelect={setPreviewSelection} key={projectRevision.projectId} view={siteView} projectId={projectRevision.projectId}
+    {projectRevision && activeId && managed?.visible!==false && <SiteStudio onSessionExpired={setExpiredToken} selection={previewSelection} onSelect={setPreviewSelection} key={projectRevision.projectId} view={siteView} projectId={projectRevision.projectId}
       documents={siteDocuments} complete={siteComplete} listUnavailable={listUnavailable} token={token} activeId={activeId}
       busy={writingReceipt || reauth === 'checking' || signingOut} editingLocked={locked}
       canAdd={canAdd} canSave={!writeBlocked} snapshot={confirmedSite?.snapshot ?? null} shell={shellDraft ?? persistedShell} shellDirty={shellDraft !== null}
