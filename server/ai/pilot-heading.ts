@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { isWebPageRevision } from '../projects/b-test-web-page-command';
 import { hasEntityIdShape } from '../../src/projects/compatibility';
 import {
-  HEADING_PROPOSAL_FIELD, HEADING_PROPOSAL_PROFILE, HEADING_PROMPT_LIMIT,
+  HEADING_BUDGET_PROFILE, HEADING_BUDGET_STATUS_PROFILE, HEADING_PROPOSAL_FIELD, HEADING_PROPOSAL_PROFILE, HEADING_PROMPT_LIMIT, isHeadingOperationId,
   type HeadingProposal, type HeadingProposalPin,
 } from '../../src/projects/heading-proposal.dto';
 import { WEB_PAGE_COMMAND_VERSION } from '../../src/projects/web-page-repository.dto';
@@ -11,29 +11,48 @@ import { preflightJsonKeysUnicode } from '../../src/readonly/json-preflight-keys
 import { preflightJsonGrammar } from '../../src/readonly/json-preflight-grammar';
 import { validateEditablePage, type EditableWebPage } from '../../src/web-page/component-page';
 import { WEB_PAGE_MAX_BYTES } from '../../src/web-page/validate';
-import { createHeadingGateway, HERO_HEADING, IMPROVE_HEADING, isRecord } from './gateway';
-import { fakeHeadingProvider } from './fake-provider';
+import { createHeadingGateway, dispatchFakeWithBudget, HERO_HEADING, IMPROVE_HEADING, isRecord, type BudgetFailure } from './gateway';
+import type { UsageLedger } from './usage-ledger';
+import { fakeHeadingProvider, type createFakeBudgetProvider } from './fake-provider';
 
 const supportedPrompt = /^предложи(?:те)? (?:новый|другой) заголовок(?: hero)?[.!?]?$/iu;
 const digestShape = /^[0-9a-f]{64}$/u;
 
 export type ParsedHeadingProposal =
   | { kind: 'invalid' | 'unsupported-prompt' }
-  | { kind: 'read'; pin: HeadingProposalPin; bytes: Buffer };
+  | { kind: 'read'; pin: HeadingProposalPin; bytes: Buffer; operationId?: string };
 
-export function parseHeadingProposal(bytes: Uint8Array): ParsedHeadingProposal {
+function readObject(bytes: Uint8Array): Record<string, unknown> | null {
   let value: unknown;
   try {
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    if (preflightJsonKeysUnicode(text).kind === 'rejected') return { kind: 'invalid' };
+    if (preflightJsonKeysUnicode(text).kind === 'rejected') return null;
     value = JSON.parse(text);
-  } catch { return { kind: 'invalid' }; }
-  if (!isRecord(value) || Object.keys(value).length !== 6 || value.profile !== HEADING_PROPOSAL_PROFILE
+  } catch { return null; }
+  return isRecord(value) ? value : null;
+}
+
+export function parseHeadingBudgetStatus(bytes: Uint8Array) {
+  const value = readObject(bytes);
+  if (!value || value.profile !== HEADING_BUDGET_STATUS_PROFILE || typeof value.projectId !== 'string'
+    || !hasEntityIdShape(value.projectId, 'project')) return null;
+  if (Object.keys(value).length === 2) return { projectId: value.projectId };
+  if (Object.keys(value).length === 3 && isHeadingOperationId(value.operationId)) {
+    return { projectId: value.projectId, operationId: value.operationId };
+  }
+  return null;
+}
+
+export function parseHeadingProposal(bytes: Uint8Array, budget = false): ParsedHeadingProposal {
+  const value = readObject(bytes);
+  if (!value || Object.keys(value).length !== (budget ? 7 : 6)
+    || value.profile !== (budget ? HEADING_BUDGET_PROFILE : HEADING_PROPOSAL_PROFILE)
+    || (budget && !isHeadingOperationId(value.operationId))
     || typeof value.prompt !== 'string' || value.prompt.length > HEADING_PROMPT_LIMIT) return { kind: 'invalid' };
   const pin = parseHeadingPin(value);
   if (!pin) return { kind: 'invalid' };
   if (!supportedPrompt.test(value.prompt.trim())) return { kind: 'unsupported-prompt' };
-  return { kind: 'read', bytes: readHeadingPage(pin), pin };
+  return { kind: 'read', bytes: readHeadingPage(pin), pin, operationId: budget ? value.operationId as string : undefined };
 }
 
 export function parseHeadingPin(value: unknown): HeadingProposalPin | null {
@@ -60,7 +79,7 @@ export function headingScopeDiff(base: EditableWebPage, candidate: EditableWebPa
   return { path: HEADING_PROPOSAL_FIELD, before, after };
 }
 
-type Outcome = HeadingProposal | { kind: 'rejected'; code: 'STALE_BASE' | 'NO_CHANGE' | 'UNAVAILABLE' | 'INVALID_CANDIDATE' };
+type Outcome = HeadingProposal | { kind: 'rejected'; code: 'STALE_BASE' | 'NO_CHANGE' | 'UNAVAILABLE' | 'INVALID_CANDIDATE' | BudgetFailure };
 
 export function readPinnedHeading(pin: HeadingProposalPin, read: Record<string, unknown>) {
   const doc = read.document;
@@ -97,23 +116,42 @@ export function validateHeadingChange(base: { page: EditableWebPage; payload: st
   return diff ? { payload, diff } : null;
 }
 
-export function createPilotHeadingProposal() {
-  const provider = fakeHeadingProvider(heading => {
-    if (heading === 'День открытых мастерских') return 'Открытые мастерские: программа дня';
-    if (heading.length <= 87) return heading + ' · программа';
-    return 'Программа события';
-  });
+export function syntheticHeading(heading: string) {
+  if (heading === 'День открытых мастерских') return 'Открытые мастерские: программа дня';
+  if (heading.length <= 87) return heading + ' · программа';
+  return 'Программа события';
+}
+
+type Budget = { ledger: UsageLedger; send: ReturnType<typeof createFakeBudgetProvider>['send'] };
+export function createPilotHeadingProposal(budget?: Budget | 'unavailable') {
+  const provider = fakeHeadingProvider(syntheticHeading);
   const propose = createHeadingGateway(provider, {
     model: 'fake-heading-v1', timeoutMs: 600, maxRequestBytes: WEB_PAGE_MAX_BYTES,
     maxRequests: 64, maxOutputTokens: 128, outputTokenBudget: 8192,
   }, validateEditablePage);
-  return async (pin: HeadingProposalPin, read: Record<string, unknown>): Promise<Outcome> => {
+  return async (pin: HeadingProposalPin, read: Record<string, unknown>, account?: string, operationId?: string): Promise<Outcome> => {
+    if (budget === 'unavailable' || (budget && (!account || !operationId)) || (operationId && !budget)) {
+      return { kind: 'rejected', code: 'AI_BUDGET_UNAVAILABLE' };
+    }
     const base = readPinnedHeading(pin, read);
     if (typeof base === 'string') return { kind: 'rejected', code: base };
+    const revision = pin.projectRevision;
+    const dispatch = budget && account && operationId ? dispatchFakeWithBudget(budget.ledger, {
+      account, projectId: revision.projectId, operationId,
+      digest: createHash('sha256').update(JSON.stringify([HEADING_BUDGET_PROFILE, HERO_HEADING, IMPROVE_HEADING,
+        revision.projectId, revision.id, revision.integrity.value, pin.documentId, pin.documentRevisionId, pin.sha256])).digest('hex'),
+    }, budget.send) : undefined;
     const result = await propose({ task: IMPROVE_HEADING, path: HERO_HEADING,
       base: { revisionId: pin.documentRevisionId, sha256: pin.sha256, payload: base.payload },
-    });
-    if (result.kind !== 'proposal') return { kind: 'rejected', code: result.code === 'NO_CHANGE' ? 'NO_CHANGE' : 'UNAVAILABLE' };
+    }, dispatch);
+    if (result.kind !== 'proposal') {
+      switch (result.code) {
+        case 'AI_BUDGET_EXHAUSTED': case 'AI_STATUS_REQUIRED': case 'AI_SCOPE_BLOCKED': case 'AI_OPERATION_CONFLICT': case 'AI_BUDGET_UNAVAILABLE': case 'AI_NOT_ADMITTED':
+        case 'NO_CHANGE': return { kind: 'rejected', code: result.code };
+        case 'BUSY': return { kind: 'rejected', code: budget ? 'AI_NOT_ADMITTED' : 'UNAVAILABLE' };
+        default: return { kind: 'rejected', code: 'UNAVAILABLE' };
+      }
+    }
     if (result.change.path !== HERO_HEADING || result.change.before !== base.page.hero.heading
       || result.contract !== base.page.version || result.revisionId !== pin.documentRevisionId || result.sha256 !== pin.sha256) {
       return { kind: 'rejected', code: 'INVALID_CANDIDATE' };

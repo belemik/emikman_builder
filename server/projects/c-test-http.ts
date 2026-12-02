@@ -5,9 +5,10 @@ import {C_TEST_PROFILE as P,CFailure,cFail,cRecord,isCOperation,isCWrite,type CJ
 import {CTestSessions} from './c-test-sessions';import {readCQuery,CTestPages,type CQuery} from './c-test-query';import {runCTestWorker} from './c-test-worker-client';
 import {createBTestVolume,adoptBTestVolume} from './b-test-volume';import {BTestLedger} from './b-test-ledger';import {BTestRepository} from './b-test-repository';
 import {createTestPrincipalBoundary} from './verified-principal';import {inspectTestFoundationPolicy,FOUNDATION_TEST_PROFILE} from './server-foundation-policy';import {PROJECT_INGEST_TEST_PROFILE} from './ingest-profile';
-import { readHeadingPage, type createPilotHeadingProposal, type parseHeadingProposal } from '../ai/pilot-heading';
+import { parseHeadingBudgetStatus, readHeadingPage, type createPilotHeadingProposal, type parseHeadingProposal } from '../ai/pilot-heading';
 import type { createHeadingApproval } from '../ai/pilot-heading-approval';
 import { HEADING_APPLY, HEADING_APPLY_PROFILE, HEADING_APPLY_MAX_BYTES,
+ HEADING_BUDGET_PROFILE, HEADING_BUDGET_STATUS_ROUTE, HEADING_BUDGET_STATUS_PROFILE, type HeadingBudgetStatus,
  HEADING_PROPOSAL_ROUTE, HEADING_PROPOSAL_PROFILE, HEADING_PROPOSAL_MAX_BYTES } from '../../src/projects/heading-proposal.dto';
 import { SHELL_WRITE } from '../../src/projects/site-shell.dto';
 import { SITE_WRITE } from '../../src/projects/site-manifest.dto';
@@ -46,6 +47,7 @@ export interface CTestOptions {readonly main?:string;readonly ledger?:string;rea
   readonly record:(entry:CRequestDiagnostic)=>void;
  };readonly beforeDispatch?:()=>Promise<void>;readonly beforeDelivery?:()=>Promise<void>;readonly fault?:()=>CJob['fault'];readonly dropCommittedOnce?:boolean;readonly webPageProfile?:{readonly assets?:ReadonlyMap<string,CWebAsset>;readonly dropEditResponseOnce?:boolean;readonly dropSiteResponseOnce?:boolean;readonly dropShellResponseOnce?:boolean;readonly port?:number;readonly workspace?:true;readonly site?:true;readonly components?:true;readonly headingProposal?:{
   readonly parse:typeof parseHeadingProposal;readonly propose:ReturnType<typeof createPilotHeadingProposal>;
+  readonly budgetStatus?:(account:string,projectId:string,operationId?:string)=>HeadingBudgetStatus;
   readonly approval?:ReturnType<typeof createHeadingApproval>;
  };readonly browserAccess?:{readonly claim:(code:string)=>string|null;readonly resolve:(handle:string)=>string|null;readonly revoke?:(handle:string)=>void;
   readonly devPassword?:{readonly verify:(password:Uint8Array)=>Promise<'ok'|'denied'|'limited'|'unconfigured'>;readonly grantOwner:()=>string|null};
@@ -144,12 +146,14 @@ export async function startCTestHttp(options:CTestOptions={}) {
    const target=req.url??'';let query:CQuery|null=null,mode:CJob['mode']='command',operation:CJob['operation'];
    const sessionRoute=WEB_PAGE_WORKSPACE_HTTP_PATH+'/session/';
    const requestingProposal=Boolean(headingProposal&&target===HEADING_PROPOSAL_ROUTE);
+   const budgetStatus=headingProposal?.budgetStatus;
+   const checkingBudget=Boolean(budgetStatus&&target===HEADING_BUDGET_STATUS_ROUTE);
    const approvalGate=headingProposal?.approval;
    const applying=Boolean(approvalGate&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/commands/'+HEADING_APPLY);
    const checkingApproval=Boolean(approvalGate&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/status/'+HEADING_APPLY);
    const recoveringApproval=Boolean(approvalGate&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/recovery/'+HEADING_APPLY);
    const approvalRequest=applying||checkingApproval||recoveringApproval;
-   const bodyLimit=requestingProposal?HEADING_PROPOSAL_MAX_BYTES:approvalRequest?HEADING_APPLY_MAX_BYTES:P.bodyBytes;
+   const bodyLimit=requestingProposal||checkingBudget?HEADING_PROPOSAL_MAX_BYTES:approvalRequest?HEADING_APPLY_MAX_BYTES:P.bodyBytes;
    if(browserAccess&&target===sessionRoute+'dev-password'){
     if(req.method==='GET'){
      if(req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')cFail(400,'C_GET_BODY');
@@ -220,7 +224,10 @@ export async function startCTestHttp(options:CTestOptions={}) {
     let decoder:string=PROJECT_INGEST_TEST_PROFILE.id;
     if(requestingProposal){
      operation=READ_WEB_PAGE;
-     decoder=HEADING_PROPOSAL_PROFILE;
+     decoder=budgetStatus?HEADING_BUDGET_PROFILE:HEADING_PROPOSAL_PROFILE;
+    }else if(checkingBudget){
+     operation=READ_WEB_PAGE;
+     decoder=HEADING_BUDGET_STATUS_PROFILE;
     }else if(approvalRequest){
      operation=READ_WEB_PAGE;
      mode=recoveringApproval?'recover':checkingApproval?'reconcile':'command';
@@ -268,13 +275,25 @@ export async function startCTestHttp(options:CTestOptions={}) {
    }finally{if(queuedAt!==undefined)queueMs=Math.round(performance.now()-queuedAt);}
    if(!sessions.current(token,lease))cFail(401,'C_SESSION');
    const bytes=mode==='read'?new Uint8Array(0):await readBody(req,controller,bodyLimit);
-   const proposal=requestingProposal?headingProposal?.parse(bytes):undefined;
+   const proposal=requestingProposal?headingProposal?.parse(bytes,Boolean(budgetStatus)):undefined;
    if(proposal?.kind==='invalid')cFail(400,'C_COMMAND');
    if(proposal?.kind==='unsupported-prompt'){
     send(res,422,JSON.stringify({scope,result:{kind:'rejected',code:'UNSUPPORTED_PROMPT'}}));return;
    }
    await wait(options.beforeDispatch,signal);if(!sessions.current(token,lease))cFail(401,'C_SESSION');if(signal.aborted)cFail(504,'C_TIMEOUT');
    if(web&&(!repository.current()||ledger.meta().mode!=='ACTIVE'))cFail(503,'C_RECOVERY');
+   if(checkingBudget&&budgetStatus){
+    const query=parseHeadingBudgetStatus(bytes);
+    if(!query)cFail(400,'C_COMMAND');
+    const grant=boundary.authorize(captured.principal,'read-project',[
+     {kind:'project',id:query.projectId,projectId:null},
+    ],'dispatch');
+    if(grant.kind!=='test-authorized'||!boundary.canDeliver(grant.delivery,lease.key))cFail(403,'C_ACCESS');
+    let status:HeadingBudgetStatus;
+    try{status=budgetStatus(grant.accountId,query.projectId,query.operationId);}
+    catch{cFail(503,'C_RECOVERY');}
+    send(res,200,JSON.stringify({scope,result:status}));return;
+   }
    const worker=(operation:CJob['operation'],mode:CJob['mode'],bytes:Uint8Array, fault:CJob['fault'])=>runCTestWorker({
     main:main.directory,ledger:volume.directory,account:lease.account,expires:lease.expires,state:lease.state,
     operation,mode,bytes,project:query?.project??null,target:query?.target??'',fault,webPageProfile:profile,
@@ -342,7 +361,7 @@ export async function startCTestHttp(options:CTestOptions={}) {
     const revision=proposal.pin.projectRevision;
     const fresh=()=>repository.matchesActiveProjectHead(delivery.accountId,revision.projectId,revision.id,revision.integrity.value);
     const stale={kind:'rejected',code:'STALE_BASE'} as const;
-    const suggested=fresh()?await headingProposal.propose(proposal.pin,result):stale;
+    const suggested=fresh()?await headingProposal.propose(proposal.pin,result,delivery.accountId,proposal.operationId):stale;
     if(!canDeliver())cFail(401,'C_SESSION');
     if(!repository.current()||ledger.meta().mode!=='ACTIVE')cFail(503,'C_RECOVERY');
     if(signal.aborted)cFail(504,'C_TIMEOUT');
@@ -354,7 +373,9 @@ export async function startCTestHttp(options:CTestOptions={}) {
       send(res,200,JSON.stringify({scope,result:{...checked,ticket}}));return;
      }
     }
-    send(res,checked.kind==='proposal'?200:checked.code==='STALE_BASE'?409:422,JSON.stringify({scope,result:checked}));
+    send(res,checked.kind==='proposal'?200:checked.code==='STALE_BASE'||checked.code==='AI_OPERATION_CONFLICT'?409
+     :checked.code==='AI_BUDGET_UNAVAILABLE'||checked.code==='AI_STATUS_REQUIRED'||checked.code==='AI_SCOPE_BLOCKED'?503
+     :checked.code==='AI_BUDGET_EXHAUSTED'||checked.code==='AI_NOT_ADMITTED'?429:422,JSON.stringify({scope,result:checked}));
     return;
    }
    const body=query?pages.page(delivery.accountId,query,reply.body,JSON.stringify(ledger.meta())):reply.body;

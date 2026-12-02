@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { BudgetAttempt, BudgetCommand, FakeUsage, UsageLedger } from './usage-ledger';
 import { preflightJsonKeysUnicode } from '../../src/readonly/json-preflight-keys';
 import type { EditableWebPage } from '../../src/web-page/component-page';
 import { validateWebPage, WEB_PAGE_MAX_BYTES } from '../../src/web-page/validate';
@@ -30,8 +31,43 @@ interface GatewayPolicy {
   readonly outputTokenBudget: number;
 }
 
+export type BudgetFailure = 'AI_BUDGET_EXHAUSTED' | 'AI_STATUS_REQUIRED' | 'AI_SCOPE_BLOCKED' | 'AI_OPERATION_CONFLICT' | 'AI_BUDGET_UNAVAILABLE' | 'AI_NOT_ADMITTED';
+type DispatchReply = { raw: string } | { code: BudgetFailure | 'PROVIDER_ERROR' };
+export type BudgetDispatch = (request: HeadingRequest, signal: AbortSignal) => Promise<DispatchReply>;
+
+export function dispatchFakeWithBudget(ledger: UsageLedger, command: BudgetCommand,
+  send: (attempt: BudgetAttempt, request: HeadingRequest, signal: AbortSignal) => Promise<{ raw: string; usage: FakeUsage }>): BudgetDispatch {
+  return async (request, signal) => {
+    let attempt: BudgetAttempt;
+    try {
+      const admission = ledger.reserve(command);
+      if (admission.kind !== 'admitted') {
+        const code = {
+          limit: 'AI_BUDGET_EXHAUSTED', status: 'AI_STATUS_REQUIRED',
+          conflict: 'AI_OPERATION_CONFLICT', blocked: 'AI_SCOPE_BLOCKED', denied: 'AI_NOT_ADMITTED',
+        } as const;
+        return { code: code[admission.kind] };
+      }
+      attempt = admission.attempt;
+      if (!ledger.claim(attempt)) return { code: 'AI_STATUS_REQUIRED' };
+    } catch { return { code: 'AI_BUDGET_UNAVAILABLE' }; }
+
+    const recordUnknown = () => {
+      try { ledger.unknown(attempt); } catch { /* The durable dispatch marker still holds the reserve. */ }
+    };
+    signal.addEventListener('abort', recordUnknown, { once: true });
+    try {
+      const reply = await send(attempt, request, signal);
+      if (ledger.settle(attempt, reply.usage)) return { raw: reply.raw };
+    } catch {
+      recordUnknown();
+    } finally { signal.removeEventListener('abort', recordUnknown); }
+    return { code: 'AI_STATUS_REQUIRED' };
+  };
+}
+
 type FailureCode = 'INVALID_SCOPE' | 'INVALID_BASE' | 'REQUEST_TOO_LARGE' | 'BUDGET_EXHAUSTED'
-  | 'BUSY' | 'TIMEOUT' | 'PROVIDER_ERROR' | 'INVALID_RESPONSE' | 'NO_CHANGE';
+  | BudgetFailure | 'BUSY' | 'TIMEOUT' | 'PROVIDER_ERROR' | 'INVALID_RESPONSE' | 'NO_CHANGE';
 
 type HeadingValidator = (input: unknown) => { valid: true; value: EditableWebPage } | { valid: false };
 
@@ -73,7 +109,7 @@ export function createHeadingGateway(provider: HeadingProvider, policy: GatewayP
   let reservedOutputTokens = 0;
   let active = false;
 
-  return async function propose(input: unknown): Promise<Result> {
+  return async function propose(input: unknown, dispatch?: BudgetDispatch): Promise<Result> {
     if (!isRecord(input) || Object.keys(input).length !== 3
         || input.task !== IMPROVE_HEADING || input.path !== HERO_HEADING) {
       return { kind: 'rejected', code: 'INVALID_SCOPE' };
@@ -97,13 +133,15 @@ export function createHeadingGateway(provider: HeadingProvider, policy: GatewayP
     if (Buffer.byteLength(JSON.stringify(request)) > maxRequestBytes) {
       return { kind: 'rejected', code: 'REQUEST_TOO_LARGE' };
     }
-    if (outputTokenBudget - reservedOutputTokens < maxOutputTokens || requests >= maxRequests) {
+    if (!dispatch && (outputTokenBudget - reservedOutputTokens < maxOutputTokens || requests >= maxRequests)) {
       return { kind: 'rejected', code: 'BUDGET_EXHAUSTED' };
     }
     if (active) return { kind: 'rejected', code: 'BUSY' };
     active = true;
-    requests++;
-    reservedOutputTokens += maxOutputTokens;
+    if (!dispatch) {
+      requests++;
+      reservedOutputTokens += maxOutputTokens;
+    }
 
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -115,13 +153,15 @@ export function createHeadingGateway(provider: HeadingProvider, policy: GatewayP
     });
     // Keep admission closed while a provider that ignored cancellation is still running.
     const work = Promise.resolve()
-      .then(() => provider.suggest(request, { model, maxOutputTokens, signal: controller.signal }))
-      .then(raw => ({ raw }), () => ({ raw: undefined, failed: true }))
+      .then(async (): Promise<DispatchReply> => dispatch
+        ? dispatch(request, controller.signal)
+        : { raw: await provider.suggest(request, { model, maxOutputTokens, signal: controller.signal }) })
+      .catch((): DispatchReply => ({ code: dispatch ? 'AI_STATUS_REQUIRED' : 'PROVIDER_ERROR' }))
       .finally(() => { active = false; });
     const reply = await Promise.race([work, deadline]);
     clearTimeout(timer);
-    if (!reply) return { kind: 'rejected', code: 'TIMEOUT' };
-    if ('failed' in reply) return { kind: 'rejected', code: 'PROVIDER_ERROR' };
+    if (!reply) return { kind: 'rejected', code: dispatch ? 'AI_STATUS_REQUIRED' : 'TIMEOUT' };
+    if ('code' in reply) return { kind: 'rejected', code: reply.code };
 
     const after = readReplacement(reply.raw);
     if (after === undefined) return { kind: 'rejected', code: 'INVALID_RESPONSE' };
