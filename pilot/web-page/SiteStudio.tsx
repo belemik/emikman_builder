@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useId, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { normalizeSiteSlug, siteSlug, SITE_PAGE_LIMIT, type PersistedSite, type SiteMetadata } from '../../src/projects/site-manifest.dto';
 import type { SiteShell } from '../../src/projects/site-shell.dto';
 import { SiteShellPart } from './SiteShell';
@@ -6,7 +6,7 @@ import { ThemeSelect } from '../../src/studio/Theme';
 import { WebPageRenderer } from '../../src/web-page/WebPageRenderer';
 import type { EditableWebPage } from '../../src/web-page/component-page';
 import type { WebPageDocumentSummary } from '../../src/projects/web-page-repository.dto';
-import { dispatch, openPage, readPage } from './client';
+import { dispatch, openPage, parseLocator, readPage, type Locator } from './client';
 import { defaultSitePage, routePage, SITE_MANIFEST_VERSION, siteDraftMetadata, siteId, validateSiteManifest, type SiteManifest } from './site-manifest';
 
 export type SiteView = 'editor' | 'structure' | 'site';
@@ -16,19 +16,30 @@ export type SiteEdits = {
   order?: readonly string[];
   home?: string;
 };
-type ReadState = { key: string; kind: 'ready'; page: EditableWebPage } | { key: string; kind: 'loading' | 'error' };
+type PreviewRead = { locator: Locator | null; path: string; token: string; revisionId?: string; sha?: string };
+type ReadState = { read: PreviewRead; kind: 'ready'; page: EditableWebPage }
+  | { read: PreviewRead; kind: 'busy' | 'session-expired' | 'denied' | 'unverified' | 'unavailable' };
 
-export type PreviewSelection = { path: string; documentId?: string; revisionId?: string; projectRevisionId?: string };
+const readMessages = {
+  busy: 'Очередь чтения занята. Повторите загрузку этой страницы.',
+  'session-expired': 'Сессия истекла. Используйте «Повторная авторизация», чтобы продолжить просмотр.',
+  denied: 'Нет доступа к этой ревизии страницы.',
+  unverified: 'Не удалось подтвердить содержимое закреплённой ревизии. Редактирование заблокировано.',
+  unavailable: 'Не удалось загрузить страницу. Повторите чтение этой ревизии.',
+};
+
+export type PreviewSelection = { path: string; documentId?: string; revisionId?: string; projectRevisionId?: string; sha256?: string };
 type PreviewNavigation = {
+  onSessionExpired: (token: string) => void;
   selection: PreviewSelection | null;
   onSelect: (selection: PreviewSelection) => void;
 };
 function pinRoute(manifest: SiteManifest, path: string): PreviewSelection {
   const page = routePage(manifest, path);
-  return { path, documentId: page?.documentId, revisionId: page?.revisionId, projectRevisionId: page?.projectRevisionId };
+  return { path, documentId: page?.documentId, revisionId: page?.revisionId, projectRevisionId: page?.projectRevisionId, sha256: page?.sha256 };
 }
 
-function SitePreview({ manifest, token, documents, shell, shellDirty, editingLocked, onNavigate, onEdit, selection, onSelect }: PreviewNavigation & {
+function SitePreview({ manifest, token, documents, shell, shellDirty, editingLocked, onNavigate, onEdit, selection, onSelect, onSessionExpired }: PreviewNavigation & {
   manifest: SiteManifest; token: string; documents: readonly WebPageDocumentSummary[];
   shell: SiteShell | null; shellDirty: boolean; editingLocked: boolean;
   onNavigate: () => void; onEdit: (document: WebPageDocumentSummary) => void;
@@ -37,12 +48,13 @@ function SitePreview({ manifest, token, documents, shell, shellDirty, editingLoc
   const pin = selection ?? pinRoute(manifest, '/');
   const { path } = pin;
   const initialPin = useRef(pin);
-  const [state, setState] = useState<ReadState>({ key: '', kind: 'loading' });
+  const [state, setState] = useState<ReadState | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
   const pageAtRoute = routePage(manifest, path);
   const selected = pageAtRoute && pageAtRoute.documentId === pin.documentId && pageAtRoute.revisionId === pin.revisionId
-    && pageAtRoute.projectRevisionId === pin.projectRevisionId ? pageAtRoute : undefined;
-  const doc = documents.find(item => item.documentId === selected?.documentId);
+    && pageAtRoute.projectRevisionId === pin.projectRevisionId && pageAtRoute.sha256 === pin.sha256 ? pageAtRoute : undefined;
+  const doc = documents.find(item => item.documentId === selected?.documentId && item.revision.projectId === manifest.projectId);
   const selectPath = useCallback((next: string) => {
     if (path === next && selected) return;
     onNavigate();
@@ -71,25 +83,48 @@ function SitePreview({ manifest, token, documents, shell, shellDirty, editingLoc
     return () => window.removeEventListener('hashchange', change);
   }, [selectPath]);
 
-  const docId = doc?.documentId, ref = doc?.revision, revisionId = doc?.revisionId, sha = doc?.sha256;
-  const readKey = docId ? docId + '/' + ref?.id + '/' + revisionId : '';
-  useEffect(() => {
+  // Compare the locator by value. List refreshes can return new objects for the same revision.
+  const locatorText = doc ? JSON.stringify({ documentId: doc.documentId, revision: doc.revision }) : '';
+  const revisionId = selected?.revisionId, sha = selected?.sha256;
+  const read = useMemo(() => ({ locator: parseLocator(locatorText), path, token, revisionId, sha }),
+    [locatorText, path, token, revisionId, sha]);
+  const current = state?.read === read ? state : null;
+  useLayoutEffect(() => {
+    const { locator } = read;
+    if (!locator) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const finish = (next: ReadState) => { if (!signal.aborted) setState(next); };
+    setState(null);
     heading.current?.focus();
-    if (!docId || !ref) return;
-    let current = true;
-    const locator = { documentId: docId, revision: ref };
-    setState({ key: readKey, kind: 'loading' });
     void (async () => {
+      let response: Record<string, unknown>;
       try {
-        const result = await openPage(await dispatch(token, readPage(locator)), locator);
-        if (result.confirmed.revisionId !== revisionId || result.confirmed.sha256 !== sha) throw Error('SITE_PAGE_PIN');
-        if (current) setState({ key: readKey, kind: 'ready', page: result.page });
+        response = await dispatch(read.token, readPage(locator), false, signal);
       } catch {
-        if (current) setState({ key: readKey, kind: 'error' });
+        finish({ read, kind: 'unavailable' });
+        return;
+      }
+      if (signal.aborted) return;
+      if (response.kind === 'session-expired' || response.kind === 'denied') {
+        if (response.kind === 'session-expired') onSessionExpired(read.token);
+        finish({ read, kind: response.kind });
+        return;
+      }
+      if (response.kind === 'read-busy') {
+        finish({ read, kind: 'busy' });
+        return;
+      }
+      try {
+        const result = await openPage(response, locator);
+        if (result.confirmed.revisionId !== read.revisionId || result.confirmed.sha256 !== read.sha) throw Error('SITE_PAGE_PIN');
+        finish({ read, kind: 'ready', page: result.page });
+      } catch {
+        finish({ read, kind: 'unverified' });
       }
     })();
-    return () => { current = false; };
-  }, [docId, ref, revisionId, sha, token, readKey]);
+    return () => controller.abort();
+  }, [read, attempt, onSessionExpired]);
 
   return <section className="live-site-preview" aria-label="Preview сайта" onClickCapture={followLink}>
     {shellDirty && <p>Preview показывает черновик общей оболочки.</p>}
@@ -115,13 +150,17 @@ function SitePreview({ manifest, token, documents, shell, shellDirty, editingLoc
     </nav>}
     <h2 ref={heading} tabIndex={-1}>{selected?.title ?? 'Маршрут не поддерживается'}</h2>
     {doc && <button className="z-button" type="button"
-      disabled={editingLocked || state.key !== readKey || state.kind !== 'ready'}
+      disabled={editingLocked || current?.kind !== 'ready'}
       onClick={() => { if ((window.location.hash.slice(1) || '/') === path) onEdit(doc); }}>Редактировать эту страницу</button>}
     {!selected ? <p role="status">{pin.documentId ? 'Прежняя страница или её ревизия недоступна. Выберите страницу для просмотра.' : 'У проекта нет страницы по этому адресу.'}</p>
       : !doc ? <p role="alert">Подтверждённый документ недоступен. Выберите страницу для просмотра.</p>
-      : state.key !== readKey || state.kind === 'loading' ? <p role="status">Загружаем подтверждённую страницу…</p>
-        : state.kind === 'error' ? <p role="alert">Не удалось открыть подтверждённую ревизию. Проверьте сессию и вернитесь в редактор.</p>
-          : state.kind === 'ready' && <div className={'live-site-paper' + (shell ? ' site-shell-paper' : '')}
+      : !current ? <p role="status">Загружаем подтверждённую страницу…</p>
+        : current.kind !== 'ready' ? <>
+          <p role="alert">{readMessages[current.kind]}</p>
+          {(current.kind === 'busy' || current.kind === 'unavailable') && <button className="z-button" type="button"
+            onClick={() => setAttempt(n => n + 1)}>Повторить загрузку страницы</button>}
+        </>
+          : <div className={'live-site-paper' + (shell ? ' site-shell-paper' : '')}
             style={shell ? { width: 'min(100%, ' + width + 'px)' } : undefined} onClick={event => {
             const link = (event.target as Element).closest<HTMLAnchorElement>('a[href^="#web-page-"]');
             const target = link?.getAttribute('href');
@@ -133,14 +172,14 @@ function SitePreview({ manifest, token, documents, shell, shellDirty, editingLoc
             section.scrollIntoView({ block: 'start' });
           }}>{shell && <SiteShellPart part="site-header" shell={shell} pages={manifest.pages}
               home={manifest.homeDocumentId} current={selected.documentId} />}
-            <WebPageRenderer page={state.page} />
+            <WebPageRenderer page={current.page} />
             {shell && <SiteShellPart part="site-footer" shell={shell} pages={manifest.pages}
               home={manifest.homeDocumentId} current={selected.documentId} />}</div>}
   </section>;
 }
 
 export function SiteStudio({ view, projectId, documents, complete, listUnavailable, token, activeId, busy, editingLocked, canAdd, canSave, snapshot, shell, shellDirty, siteState,
-  draft, feedback, onAdd, onSave, onRetry, onView, onEdit, onWorkspace, onDraftChange, onPreviewNavigate, selection, onSelect }: PreviewNavigation & {
+  draft, feedback, onAdd, onSave, onRetry, onView, onEdit, onWorkspace, onDraftChange, onPreviewNavigate, selection, onSelect, onSessionExpired }: PreviewNavigation & {
   view: SiteView; projectId: string; documents: readonly WebPageDocumentSummary[]; complete: boolean; listUnavailable: boolean; token: string; activeId: string;
   busy: boolean; editingLocked: boolean; canAdd: boolean; canSave: boolean; snapshot: PersistedSite | null; shell: SiteShell | null; shellDirty: boolean;
   siteState: 'loading' | 'error' | 'ready'; draft: SiteEdits | null;
@@ -224,7 +263,7 @@ export function SiteStudio({ view, projectId, documents, complete, listUnavailab
     {view === 'site' && <p>Навигация показывает текущую структуру сайта. Содержимое страниц открывается по подтверждённым ревизиям.</p>}
     {siteState === 'loading' && <p aria-live="polite">Читаем подтверждённую структуру…</p>}
     {siteState === 'error' && <p role="alert">Не удалось прочитать структуру. <button type="button" className="z-button" onClick={onRetry}>Повторить чтение</button></p>}
-    {view === 'site' && !issue && !listUnavailable && siteState === 'ready' ? <SitePreview selection={selection} onSelect={onSelect} manifest={preview} token={token} documents={documents} shell={shell} shellDirty={shellDirty}
+    {view === 'site' && !issue && !listUnavailable && siteState === 'ready' ? <SitePreview onSessionExpired={onSessionExpired} selection={selection} onSelect={onSelect} manifest={preview} token={token} documents={documents} shell={shell} shellDirty={shellDirty}
       editingLocked={busy || editingLocked} onNavigate={onPreviewNavigate} onEdit={onEdit} />
       : view === 'structure' && siteState === 'ready' && !listUnavailable && <ol className="live-site-pages" aria-label="Порядок страниц">
         {pages.map((page, index) => {

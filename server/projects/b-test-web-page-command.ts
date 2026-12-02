@@ -1,5 +1,5 @@
 import { hasEntityIdShape } from '../../src/projects/compatibility';
-import type { RequestJson } from '../../src/projects/repository.dto';
+import type { ProjectRevisionReferenceDTO, RequestJson } from '../../src/projects/repository.dto';
 import {
   CREATE_WEB_PAGE_PROJECT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, SAVE_WEB_PAGE,
   WEB_PAGE_WORKSPACE_COMMAND_VERSION, WEB_PAGE_MANIFEST_PROFILE, COMPONENT_PAGE_MANIFEST_PROFILE,
@@ -27,7 +27,7 @@ export function isWebPageCommand(operation: string, data: RequestJson): boolean 
   if (operation === SHELL_WRITE) {
     return record(data, ['dtoVersion', 'projectId', 'expectedRevision', 'idempotencyKey', 'shell'])
       && data.dtoVersion === SHELL_COMMAND_VERSION && typeof data.projectId === 'string'
-      && hasEntityIdShape(data.projectId, 'project') && validRevision(data.expectedRevision, data.projectId)
+      && hasEntityIdShape(data.projectId, 'project') && isWebPageRevision(data.expectedRevision, data.projectId)
       && parseSiteShell(data.shell) !== null;
   }
   if (operation === SITE_WRITE || operation === SITE_READ) {
@@ -36,7 +36,7 @@ export function isWebPageCommand(operation: string, data: RequestJson): boolean 
     return record(data, ['dtoVersion', 'projectId', refField, ...(writing ? ['idempotencyKey', 'manifest'] : [])])
       && data.dtoVersion === SITE_COMMAND_VERSION
       && typeof data.projectId === 'string' && hasEntityIdShape(data.projectId, 'project')
-      && validRevision(data[refField], data.projectId)
+      && isWebPageRevision(data[refField], data.projectId)
       && (!writing || parseSiteMetadata(data.manifest, data.projectId) !== null);
   }
   const writing = isWebPageSave(operation);
@@ -48,11 +48,11 @@ export function isWebPageCommand(operation: string, data: RequestJson): boolean 
   if (!(operation === SAVE_WEB_PAGE && data.documentId === null)
     && (typeof data.documentId !== 'string' || !hasEntityIdShape(data.documentId, 'document'))) return false;
 
-  return validRevision(writing ? data.expectedRevision : data.revision, data.projectId)
+  return isWebPageRevision(writing ? data.expectedRevision : data.revision, data.projectId)
     && (!writing || (operation === SAVE_COMPONENT_PAGE ? validateComponentPage(data.payload) : validateWebPage(data.payload)).valid);
 }
 
-function validRevision(ref: unknown, projectId: string): boolean {
+export function isWebPageRevision(ref: unknown, projectId: string): ref is ProjectRevisionReferenceDTO {
   if (!record(ref, ['kind', 'id', 'projectId', 'integrity']) || ref.kind !== 'project'
     || ref.projectId !== projectId || typeof ref.id !== 'string' || !hasEntityIdShape(ref.id, 'project-revision')) return false;
   const digest = ref.integrity;

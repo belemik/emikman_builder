@@ -15,6 +15,8 @@ import {
 } from '../src/projects/web-page-repository.dto';
 import { SITE_COMMAND_VERSION, SITE_MANIFEST_VERSION, SITE_PROJECT_PROFILE, SITE_READ, SITE_WRITE, siteId } from '../src/projects/site-manifest.dto';
 import { SHELL_COMMAND_VERSION, SHELL_WRITE, SITE_SHELL_VERSION } from '../src/projects/site-shell.dto';
+import { HEADING_PROPOSAL_EXAMPLE, HEADING_PROPOSAL_PROFILE, HEADING_PROPOSAL_ROUTE } from '../src/projects/heading-proposal.dto';
+import { createPilotHeadingProposal, headingScopeDiff, parseHeadingProposal } from '../server/ai/pilot-heading';
 import { createRequest } from './fixtures/p03-support';
 
 const event = readFileSync(new URL('./fixtures/web-page/event.valid.json', import.meta.url), 'utf8');
@@ -786,4 +788,100 @@ test('component save pre-commit fault leaves heads, DocumentRevision, receipt an
   });
   assert.equal(result.status, 503);
   assert.deepEqual(counts(h), before);
+});
+
+test('Fake AI uses the owned current project and exact WebPage pin without writing any data', async t => {
+  const propose = createPilotHeadingProposal();
+  const { h, request, owner, other, sessions } = await useHarness(t, {
+    webPageProfile: { site:true, components:true, headingProposal:{ parse:parseHeadingProposal, propose } },
+  }, true);
+  const make = (key:string) => request(CREATE_WEB_PAGE_PROJECT, {
+    dtoVersion:WEB_PAGE_WORKSPACE_COMMAND_VERSION, idempotencyKey:key, payload:event,
+  });
+  const { receipt: first } = (await (await make('ai-first')).json()).result;
+  const { receipt: separate } = (await (await make('ai-separate')).json()).result;
+  const { receipt: second } = (await (await request(ADD_WEB_PAGE_DOCUMENT, {
+    ...command(first), idempotencyKey:'ai-append',
+  })).json()).result;
+  const pin = (receipt: typeof first, projectRevision = receipt.revision) => ({
+    profile:HEADING_PROPOSAL_PROFILE, projectRevision, documentId:receipt.document.documentId,
+    documentRevisionId:receipt.document.revisionId, sha256:receipt.document.sha256, prompt:HEADING_PROPOSAL_EXAMPLE,
+  });
+  const send = (input:unknown, token=owner, origin=h.url) => fetch(h.url+HEADING_PROPOSAL_ROUTE, {
+    method:'POST', headers:{ Origin:origin, Authorization:'Bearer '+token, 'Content-Type':'application/json',
+      'x-test-decoder-profile':HEADING_PROPOSAL_PROFILE }, body:JSON.stringify(input),
+  });
+  const oldCounts = counts(h);
+  const requestA = pin(first,second.revision);
+  const { result: a } = await (await send(requestA)).json();
+  assert.equal(a.kind,'proposal');
+  assert.equal(a.contract,'0.1');
+  assert.equal(a.validation,'passed');
+  assert.equal(a.pin.documentId,first.document.documentId);
+  assert.deepEqual(a.scopeDiff,{ path:'/hero/heading',before:'День открытых мастерских',after:'Открытые мастерские: программа дня' });
+  assert.equal((await send(requestA,other)).status,403);
+  assert.equal((await send(requestA,owner,'https://foreign.invalid')).status,403);
+  assert.equal((await send({...requestA,payload:event})).status,400);
+  assert.equal((await send({...requestA,prompt:'Поменяй раздел программы'})).status,422);
+  assert.equal((await send(pin(first))).status,409);
+  assert.equal((await send({...requestA,sha256:'0'.repeat(64)})).status,409);
+  assert.equal((await send({...requestA,documentId:second.document.documentId})).status,409);
+  assert.equal((await send({...requestA,documentId:separate.document.documentId})).status,403);
+  assert.deepEqual(counts(h),oldCounts);
+
+  const raw = { ...JSON.parse(event), version:'0.2', sections:[
+    { id:'text-'+'a'.repeat(32),kind:'text',heading:'Закреплённый раздел',body:'Точные UTF-8 байты · 🌅' },
+  ] };
+  const payload = JSON.stringify(raw);
+  const { receipt: components } = (await (await request(SAVE_COMPONENT_PAGE, {
+    ...command(second,payload,second.document.documentId),dtoVersion:COMPONENT_PAGE_COMMAND_VERSION,idempotencyKey:'ai-components',
+  })).json()).result;
+  const baseline = counts(h);
+  const offered = await send(pin(components));
+  assert.equal(offered.status,200);
+  const { result: b } = await offered.json();
+  assert.equal(b.contract,'0.2');
+  assert.equal(b.pin.sha256,createHash('sha256').update(payload).digest('hex'));
+  assert.equal(b.pin.documentRevisionId,components.document.revisionId);
+  assert.equal(b.scopeDiff.path,'/hero/heading');
+  assert.equal(headingScopeDiff(raw,{ ...raw, hero:{...raw.hero,heading:'После'}, sections:[] }),null);
+  const read = await request(READ_WEB_PAGE,{
+    dtoVersion:WEB_PAGE_COMMAND_VERSION,projectId:components.projectId,revision:components.revision,documentId:components.document.documentId,
+  });
+  const { document } = (await read.json()).result;
+  assert.equal(Buffer.from(document.payload,'base64').toString('utf8'),payload);
+  assert.deepEqual(counts(h),baseline);
+  sessions.revoke(owner);
+  assert.equal((await send(pin(components))).status,401);
+});
+
+test('Fake AI discards a late result when its session is revoked before delivery', async t => {
+  let ready!: () => void;
+  let unblock!: () => void;
+  const started = new Promise<void>(resolve => { ready=resolve; });
+  const gate = new Promise<void>(resolve => { unblock=resolve; });
+  const underlying = createPilotHeadingProposal();
+  const { h, request, owner, sessions } = await useHarness(t, {
+    webPageProfile:{ site:true,components:true,headingProposal:{
+      parse:parseHeadingProposal,
+      propose:async (...args) => { ready(); await gate; return underlying(...args); },
+    } },
+  }, true);
+  const { receipt } = (await (await request(CREATE_WEB_PAGE_PROJECT,{
+    dtoVersion:WEB_PAGE_WORKSPACE_COMMAND_VERSION,idempotencyKey:'ai-revoke',payload:event,
+  })).json()).result;
+  const baseline=counts(h);
+  const attempt=fetch(h.url+HEADING_PROPOSAL_ROUTE,{ method:'POST',
+    headers:{ Origin:h.url,Authorization:'Bearer '+owner,'Content-Type':'application/json','x-test-decoder-profile':HEADING_PROPOSAL_PROFILE },
+    body:JSON.stringify({ profile:HEADING_PROPOSAL_PROFILE,projectRevision:receipt.revision,documentId:receipt.document.documentId,
+      documentRevisionId:receipt.document.revisionId,sha256:receipt.document.sha256,prompt:HEADING_PROPOSAL_EXAMPLE }),
+  });
+  const pending=await Promise.race([started.then(()=>null),attempt]);
+  assert.equal(pending,null);
+  sessions.revoke(owner);
+  unblock();
+  const response=await attempt;
+  assert.equal(response.status,401);
+  assert.equal(Object.hasOwn(await response.json(),'result'),false);
+  assert.deepEqual(counts(h),baseline);
 });

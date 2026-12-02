@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { WebPageEditor, useEventSession, type SharedPageChrome } from '../../src/web-page/WebPageEditor';
+import { AIHeading } from './AIHeading';
 import { Library, type LibraryReceipt, type StudioActivity, type StudioTarget } from './Library';
+import { HEADING_APPLY } from '../../src/projects/heading-proposal.dto';
 import { ProjectLibrary, type LibraryPreferences, type ProjectLibrarySource } from './ProjectLibrary';
 import { defaultShell, ShellInspector, SiteShellPart } from './SiteShell';
 import { parseSiteShell, SHELL_WRITE, type SiteShell } from '../../src/projects/site-shell.dto';
@@ -14,7 +16,7 @@ import { ADD_WEB_PAGE_DOCUMENT, CREATE_WEB_PAGE_PROJECT, SAVE_COMPONENT_PAGE, is
   type WebPageDocumentSummary } from '../../src/projects/web-page-repository.dto';
 import { validateEditablePage, type EditableWebPage, type TextSection } from '../../src/web-page/component-page';
 import type { Layer } from '../../src/web-page/WebPageLayers';
-import type { PageDraft } from '../../src/web-page/useEventSession';
+import { rebaseConfirmedHeading, syncConfirmedHeading, type ConfirmedHeading, type PageDraft } from '../../src/web-page/useEventSession';
 import type { WebPageV01 } from '../../src/web-page/contract';
 import event from '../../tests/fixtures/web-page/event.valid.json';
 import '@fontsource/manrope/400.css';
@@ -26,9 +28,9 @@ import '../../src/web-page/web-page.css';
 import './pilot.css';
 import './library.css';
 import {
-  addPage, confirmSave, confirmShellSave, confirmSiteSave, createProject, dispatch, listDocuments, loginWithPassword, logoutSession, readSite, saveSite,
+  addPage, confirmHeadingSave, confirmSave, confirmShellSave, confirmSiteSave, createProject, dispatch, listDocuments, loginWithPassword, logoutSession, readSite, saveSite,
   openPage, parseLocator, readPage, recoverOperation, sameContext, savePage, saveShell,
-  type BrowserSession, type Command, type Confirmed, type Locator, type OperationProof,
+  type BrowserSession, type Command, type Confirmed, type HeadingCommand, type Locator, type OperationProof,
 } from './client';
 
 type DocumentList = ProjectLibrarySource | { kind: 'cancelled' };
@@ -61,11 +63,12 @@ type OpenDocument = {
   draft: PageDraft | null;
   savedPayload: string;
   savedTitle: string;
+  confirmedHeading?: ConfirmedHeading;
 };
 const eventPage = event as WebPageV01;
 const isEdited = (doc: OpenDocument) => doc.draft !== null || JSON.stringify(doc.accepted) !== doc.savedPayload;
 
-type DocumentStatus = 'opened' | 'idle' | 'saved' | 'invalid' | 'conflict' | 'write-rejected' | 'site-capacity' | 'denied';
+type DocumentStatus = 'opened' | 'idle' | 'saved' | 'invalid' | 'conflict' | 'write-rejected' | 'site-capacity' | 'ai-capacity' | 'ai-auth-refused' | 'ai-expired' | 'ai-stopped' | 'denied';
 type ReceiptRecovery = { kind: 'writing' | 'unknown' | 'expired'; command: Command };
 type DisplayStatus = DocumentStatus | 'dirty' | 'busy' | 'unknown' | 'auth-required' | 'receipt-expired';
 const labels: Record<DisplayStatus, string> = {
@@ -73,6 +76,10 @@ const labels: Record<DisplayStatus, string> = {
   saved: 'Сохранено', invalid: 'Ошибка валидации', conflict: 'Конфликт ревизий',
   'write-rejected': 'Сохранение отклонено. Правки остались в редакторе.',
   'site-capacity': 'Очередь занята. Правки остались в этой вкладке. Нажмите «Сохранить структуру» ещё раз.',
+  'ai-capacity': 'Очередь занята. Предложение не записано. Можно повторить сохранение вручную.',
+  'ai-auth-refused': 'Предложение не записано. После повторного входа можно подтвердить сохранение вручную.',
+  'ai-expired': 'Срок подтверждения истёк. Запросите новое предложение.',
+  'ai-stopped': 'Предложение не сохранено. Проверьте текущую ревизию и ручные правки заголовка, затем запросите новое предложение.',
   unknown: 'Исход сохранения неизвестен. Проверьте исходный receipt.',
   denied: 'Не удалось открыть указанную ревизию.',
   'auth-required': 'Сессия недействительна. Введите пароль, затем повторите действие.',
@@ -248,7 +255,7 @@ function StudioEditor({ active, document, projectLabel, onBack, controls, shared
 }) {
   const [selection, setSelection] = useState<Layer | null>(null);
   const savedVersion = promoting ? '0.2' : document.confirmed.context.contract;
-  const session = useEventSession(document.initial, { onDraftChange, onApply, savedVersion, locked: false });
+  const session = useEventSession(document.initial, { onDraftChange, onApply, savedVersion, locked: false, confirmedHeading: document.confirmedHeading });
   return active ? <WebPageEditor session={session} projectLabel={projectLabel} pageTitle={document.savedTitle} onBack={onBack} storageControls={controls} shared={shared} initialPreview={initialPreview}
     initialSelection={selection} onSelectionChange={setSelection} onPreviewChange={onPreviewChange} /> : null;
 }
@@ -268,6 +275,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const [documentList, setDocumentList] = useState<DocumentList>(() =>
     managed?.list.kind === 'ready' ? confirmedDocumentList(managed.list, managedProjectId) : { kind: 'idle' });
   const [listRetryRequested, setListRetryRequested] = useState(false);
+  const studioSave = useRef<HTMLDivElement>(null);
   const [libraryReceipt, setLibraryReceipt]=useState<LibraryReceipt>();
   // The Create form belongs to the Workspace owner in this tab. The root
   // survives same-owner reauthentication and is remounted after sign-out.
@@ -283,6 +291,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const [opened, setOpened] = useState<ReadonlyMap<string, OpenDocument>>(() => new Map());
   const [activeId, setActiveId] = useState<string>();
   const [projectRevision, setProjectRevision] = useState<Confirmed['revision']>();
+  const [projectName, setProjectName] = useState<string>();
   const [siteView, setSiteView] = useState<SiteView>('editor');
   const [siteDraft, setSiteDraft] = useState<SiteEdits | null>(null);
   const [siteRead, setSiteRead] = useState<{ revisionId: string; kind: 'ready' | 'error'; snapshot: PersistedSite | null; shell: SiteShell | null }>();
@@ -295,6 +304,8 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const confirmed = active?.confirmed;
   const appliedPayload = active ? JSON.stringify(active.accepted) : undefined;
   const changed = active ? appliedPayload !== active.savedPayload : false;
+  const localHeadingConflict = Boolean(active && (active.accepted.hero.heading !== active.savedTitle
+    || active.draft?.hero && active.draft.hero.heading !== active.savedTitle));
   const edits: ProjectEdit[] = [];
   for (const [documentId, doc] of opened) {
     if (doc.confirmed.revision.projectId === projectRevision?.projectId && isEdited(doc)) {
@@ -358,6 +369,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       focusProofStatus.current = false;
     }
   }, [operationProof]);
+  const [retryHeading, setRetryHeading] = useState<HeadingCommand | null>(null);
   const [lastWrite, setLastWrite] = useState<Command['op']>();
   const [recovered, setRecovered] = useState(false);
   const [reauth, setReauth] = useState<'idle' | 'checking' | 'accepted' | 'denied'>('idle');
@@ -505,6 +517,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     if (writing.current || pageRead.current !== null || needsReauth || reauth === 'checking' || signingOut || receiptExpired
       || (reconcile ? pending !== command : pending !== null)) return;
     writing.current = true;
+    setRetryHeading(null);
     const sentDraft = reconcile ? submittedSiteDraft : siteDraft;
     if (command.op === SITE_WRITE && !reconcile) setSubmittedSiteDraft(sentDraft);
     const sentShell = reconcile ? submittedShellDraft : shellDraft;
@@ -523,7 +536,10 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
           setReceiptRecovery(null);
           setSubmittedSiteDraft(null);
           setSubmittedShellDraft(null);
-          setStatus(confirmed ? 'opened' : 'idle');
+          if (command.op === HEADING_APPLY) {
+            setRetryHeading(command);
+            setStatus('ai-auth-refused');
+          } else setStatus(confirmed ? 'opened' : 'idle');
         } else setReceiptRecovery({ kind: 'unknown', command });
         return;
       }
@@ -535,7 +551,8 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
         setReceiptRecovery(null);
         setSubmittedSiteDraft(null);
         setSubmittedShellDraft(null);
-        setStatus('site-capacity');
+        if (command.op === HEADING_APPLY) setRetryHeading(command);
+        setStatus(command.op === HEADING_APPLY ? 'ai-capacity' : 'site-capacity');
         return;
       }
       if (response.kind === 'conflict') {
@@ -543,7 +560,34 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
         setStatus(response.reason === 'EXPECTED_REVISION_MISMATCH' ? 'conflict' : 'write-rejected');
         return;
       }
-      if (response.kind === 'invalid') { setReceiptRecovery(null); setStatus('invalid'); return; }
+      if (response.kind === 'invalid') {
+        setReceiptRecovery(null);
+        setStatus(command.op === HEADING_APPLY ? response.code === 'APPROVAL_EXPIRED' ? 'ai-expired' : 'ai-stopped' : 'invalid');
+        return;
+      }
+      if (command.op === HEADING_APPLY) {
+        const result = await confirmHeadingSave(response, command);
+        const doc = opened.get(result.documentId);
+        if (!doc || !sameContext(result.context, doc.confirmed.context)) throw Error('AI_RECEIPT_CONTEXT');
+        const { before, after } = command.approval.scopeDiff;
+        const heading = { revisionId: result.revisionId, before, after };
+        const saved = validateEditablePage(doc.savedPayload);
+        if (!saved.valid || saved.value.hero.heading !== before) throw Error('AI_LOCAL_BASE');
+        const savedPayload = JSON.stringify(syncConfirmedHeading(saved.value, heading));
+        setOpened(previous => {
+          const current = previous.get(result.documentId);
+          if (!current) return previous;
+          const accepted = rebaseConfirmedHeading(current.accepted, heading);
+          const draft = accepted !== current.accepted && current.draft?.hero
+            ? { ...current.draft, hero: syncConfirmedHeading(current.draft.hero, heading) } : current.draft;
+          return new Map(previous).set(result.documentId, { ...current,
+            accepted, draft, savedPayload, confirmed: result, savedTitle: after, confirmedHeading: heading });
+        });
+        advanceProject(result.revision, { confirmed: result, title: after });
+        acknowledge(result.revision);
+        setReceiptRecovery(null); setStatus('saved'); setRecovered(reconcile);
+        return;
+      }
       if (command.op === SHELL_WRITE) {
         const result = confirmShellSave(response, command);
         if (!confirmedSite?.snapshot) throw Error('SHELL_SITE_PIN');
@@ -669,7 +713,10 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
         throw Error('C_WEB_LIST_REVISION');
       }
       showDocument(result.confirmed, result.page);
-      if (startingProject || !projectRevision) setProjectRevision(result.confirmed.revision);
+      if (startingProject || !projectRevision) {
+        setProjectRevision(result.confirmed.revision);
+        setProjectName(result.projectName);
+      }
       setWorkspaceOpen(false);
       setEditorPreviewTarget(inEditorPreview ? result.confirmed.documentId : undefined);
       setSiteView(view);
@@ -792,6 +839,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     if (confirmed) setLocatorText(JSON.stringify({ revision: confirmed.revision, documentId: confirmed.documentId }));
     setReceiptRecovery(previous => previous?.kind === 'expired' ? previous : null);
     setLastWrite(undefined); setOpened(new Map()); setActiveId(undefined); setProjectRevision(undefined);
+    setProjectName(undefined); setRetryHeading(null);
     setSiteView('editor'); setSiteDraft(null); setSubmittedSiteDraft(null); setSiteRead(undefined);
     setShellDraft(null); setSubmittedShellDraft(null); setShellConfirmed(false); setEditorPreviewTarget(undefined);
     setRecovered(false); setReauth('idle'); setStatus('idle');
@@ -865,6 +913,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const edited = active ? isEdited(active) : false;
   const writingSite = lastWrite === SITE_WRITE;
   const writingShell = lastWrite === SHELL_WRITE;
+  const writingHeading = lastWrite === HEADING_APPLY;
   const shellHasNewerEdits = writingShell && !receiptRecovery && !needsReauth && status === 'saved' && shellDraft !== null;
   const display: DisplayStatus = readingPage || writingReceipt ? 'busy'
     : receiptExpired ? 'receipt-expired'
@@ -880,16 +929,19 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   if (display === 'saved' && writingShell) statusText = 'Общая оболочка сохранена';
   if (shellHasNewerEdits) statusText = 'Черновик оболочки · предыдущая версия сохранена';
   if (writingShell && display === 'busy' && pending) statusText = 'Сохраняем общую оболочку…';
+  if (writingHeading && !receiptRecovery && !needsReauth && status === 'saved') statusText = edited
+    ? 'Заголовок AI сохранён. Остальные правки остались в этой вкладке.' : 'Заголовок AI сохранён.';
   const createRefused = lastWrite === CREATE_WEB_PAGE_PROJECT && display === 'site-capacity';
   if (createRefused) statusText = 'Очередь занята. Проект не создан. Откройте «Создать проект», чтобы повторить с прежним названием.';
   if (lastWrite && isWebPageSave(lastWrite) && display === 'site-capacity') statusText = 'Очередь занята. Правки этой страницы сохранены во вкладке. Нажмите «Сохранить» ещё раз.';
   if (writingShell && display === 'site-capacity') statusText = 'Очередь занята. Правки остались в этой вкладке. Нажмите «Сохранить Site Shell» ещё раз.';
-  if (recovered && !readingPage && !needsReauth) {
+  if (recovered && !writingHeading && !readingPage && !needsReauth) {
     statusText = writingShell ? (shellHasNewerEdits ? 'Черновик оболочки · предыдущая версия подтверждена по receipt' : 'Общая оболочка сохранена · результат восстановлен по receipt')
       : writingSite ? 'Структура сохранена · результат восстановлен по receipt'
       : edited ? 'Изменено · предыдущая ревизия подтверждена по receipt' : 'Сохранено · результат восстановлен по receipt';
   }
-  const message = hideStatus ? null : <p className="live-status" data-state={display} role="status" data-testid="storage-status">{statusText}</p>;
+  if (writingHeading && recovered && !receiptRecovery && !needsReauth && status === 'saved') statusText += ' Результат восстановлен по receipt.';
+  const message = hideStatus ? null : <p className="live-status" data-state={display} role="status" data-testid="storage-status" tabIndex={-1}>{statusText}</p>;
   const reauthorization = managed?.visible !== false && (!managed || Boolean(confirmed) || needsReauth) && <details>
     <summary ref={createAwaitingReauth ? createReauthSummary : undefined}>Повторная авторизация</summary>
     <DevPasswordForm action="Обновить сессию" busy={reauth === 'checking'}
@@ -902,7 +954,13 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     disabled={needsReauth || reauth === 'checking' || signingOut || checkingRecovery} onClick={recoverWorkspace}>К моим документам</button>;
   const locked = signingOut || checkingRecovery || Boolean(pending) || needsReauth || reauth === 'checking';
   const reconciliation = pending && receiptRecovery?.kind === 'unknown'
-    ? <button type="button" className="z-button" disabled={reauth === 'checking' || needsReauth} onClick={() => void write(pending, true)}>Проверить receipt</button> : null;
+    ? <button type="button" className="z-button" disabled={reauth === 'checking' || needsReauth} onClick={event => {
+      const { currentTarget: button } = event;
+      const surface = pending.op === HEADING_APPLY && document.activeElement === button
+        ? button.closest('.live-save, .live-site, .live-project-library, .zs-live-workspace') : null;
+      surface?.querySelector<HTMLElement>('[data-testid="storage-status"]')?.focus();
+      void write(pending, true);
+    }}>Проверить receipt</button> : null;
   const studioTarget=managed?.target;
   const studioReport=managed?.report;
   useEffect(() => {
@@ -974,7 +1032,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   </StudioDocumentWorkspace>;
   const library = libraryEnabled && <ProjectLibrary source={workspaceList} groups={projects} preferences={libraryPreferences}
     onPreferences={setLibraryPreferences} blocked={libraryBlocked} createBlocked={locked || receiptExpired} currentId={projectRevision?.projectId}
-    currentTitle={active?.savedTitle} hasLocalWork={hasLocalWork} onOpen={doc => requestWorkspaceTransition({kind:'open',doc})}
+    currentTitle={active?.savedTitle} projectName={projectName} hasLocalWork={hasLocalWork} onOpen={doc => requestWorkspaceTransition({kind:'open',doc})}
     onResume={resumeStudio} onCloseProject={() => requestWorkspaceTransition()}
     onCreate={createFromLibrary} onRefresh={() => void refreshDocuments(token)} actions={<>{libraryFeedback}{authNotice}{reconciliation}{needsReauth && reauthorization}{recoveryFeedback}{logout}<ExpiredReceiptDrafts drafts={receiptDrafts} /></>}>
     {!active && <details className="live-reference"><summary>Открыть историческую ревизию</summary><form onSubmit={reopenReference}>
@@ -1023,6 +1081,20 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   </StudioDocumentWorkspace>;
 
   const writeBlocked = locked || readingPage || status === 'conflict' || status === 'write-rejected' || receiptExpired;
+  function applyHeading(command: HeadingCommand) {
+    const { pin, scopeDiff, expiresAt } = command.approval;
+    if (managed?.visible === false || writeBlocked || writing.current || localHeadingConflict || confirmed?.documentId !== pin.documentId
+      || confirmed.revisionId !== pin.documentRevisionId || confirmed.sha256 !== pin.sha256
+      || active?.savedTitle !== scopeDiff.before || projectRevision?.id !== pin.projectRevision.id
+      || projectRevision.integrity.value !== pin.projectRevision.integrity.value) return false;
+    if (Date.now() >= expiresAt) { setRetryHeading(null); setStatus('ai-expired'); return true; }
+    if (rebaseConfirmedHeading(active.accepted, { revisionId: pin.documentRevisionId, ...scopeDiff }) === active.accepted) {
+      setRetryHeading(null); setStatus('ai-stopped'); return true;
+    }
+    void write(command);
+    requestAnimationFrame(() => studioSave.current?.querySelector<HTMLElement>('[data-testid="storage-status"]')?.focus());
+    return true;
+  }
   const canAdd = !writeBlocked && siteComplete && siteDocuments.length < SITE_PAGE_LIMIT;
   function appendPage() {
     if (!projectRevision || !canAdd) return;
@@ -1072,9 +1144,18 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
         onClick={() => changeSiteView('structure')}>Структура сайта</button>
       <details className="live-guide"><summary aria-label="О названиях страниц и черновиках">О страницах</summary><p id={pageGuide}>Названия страниц берутся из сохранённых заголовков Hero. {draftLifetime}</p></details>
     </nav>
-    <div className="live-save" data-state={display}>
+    <div ref={studioSave} className="live-save" data-state={display}>
       {message}{authNotice}{reconciliation}{recoveryButton}{managed && recoveryFeedback}{documentListFeedback}{logout}
       <ExpiredReceiptDrafts drafts={receiptDrafts.filter(draft => draft.projectId === projectRevision?.projectId)} />
+      {document.documentElement.dataset.fakeAi === 'enabled' && confirmed && projectRevision &&
+        <AIHeading key={confirmed.documentId + projectRevision.id + confirmed.revisionId} token={token}
+          pin={{ projectRevision, documentId: confirmed.documentId, documentRevisionId: confirmed.revisionId, sha256: confirmed.sha256 }}
+          contract={confirmed.context.contract} before={active.savedTitle} title={active.savedTitle}
+          disabled={writeBlocked || status === 'denied' || leaving !== null || managed?.visible===false || (libraryEnabled && workspaceOpen)}
+          localConflict={localHeadingConflict} onSave={applyHeading} />}
+      {retryHeading && (status === 'ai-capacity' || status === 'ai-auth-refused') && <button type="button" className="z-button" disabled={writeBlocked} onClick={() => {
+        if (!applyHeading(retryHeading)) { setRetryHeading(null); setStatus('ai-stopped'); }
+      }}>Повторить сохранение предложения</button>}
       {status === 'conflict' && <ConflictRecovery edits={edits} structure={siteDraft} shell={shellDraft} onBack={managed ? ()=>requestWorkspaceTransition() : back} />}
       {shellDraft && <p>Есть черновик общей оболочки.</p>}
       {confirmedSite?.kind === 'ready' && !savedSite && <p>Сохраните структуру сайта, чтобы редактировать общие Header и Footer.</p>}
@@ -1102,7 +1183,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   return <>
     {libraryEnabled && workspaceOpen && library}
     <div className="live-studio-host" hidden={libraryEnabled && workspaceOpen}>
-    {projectRevision && activeId && managed?.visible!==false && <SiteStudio selection={previewSelection} onSelect={setPreviewSelection} key={projectRevision.projectId} view={siteView} projectId={projectRevision.projectId}
+    {projectRevision && activeId && managed?.visible!==false && <SiteStudio onSessionExpired={setExpiredToken} selection={previewSelection} onSelect={setPreviewSelection} key={projectRevision.projectId} view={siteView} projectId={projectRevision.projectId}
       documents={siteDocuments} complete={siteComplete} listUnavailable={listUnavailable} token={token} activeId={activeId}
       busy={writingReceipt || reauth === 'checking' || signingOut} editingLocked={locked}
       canAdd={canAdd} canSave={!writeBlocked} snapshot={confirmedSite?.snapshot ?? null} shell={shellDraft ?? persistedShell} shellDirty={shellDraft !== null}

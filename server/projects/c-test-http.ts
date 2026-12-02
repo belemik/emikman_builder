@@ -5,6 +5,10 @@ import {C_TEST_PROFILE as P,CFailure,cFail,cRecord,isCOperation,isCWrite,type CJ
 import {CTestSessions} from './c-test-sessions';import {readCQuery,CTestPages,type CQuery} from './c-test-query';import {runCTestWorker} from './c-test-worker-client';
 import {createBTestVolume,adoptBTestVolume} from './b-test-volume';import {BTestLedger} from './b-test-ledger';import {BTestRepository} from './b-test-repository';
 import {createTestPrincipalBoundary} from './verified-principal';import {inspectTestFoundationPolicy,FOUNDATION_TEST_PROFILE} from './server-foundation-policy';import {PROJECT_INGEST_TEST_PROFILE} from './ingest-profile';
+import { readHeadingPage, type createPilotHeadingProposal, type parseHeadingProposal } from '../ai/pilot-heading';
+import type { createHeadingApproval } from '../ai/pilot-heading-approval';
+import { HEADING_APPLY, HEADING_APPLY_PROFILE, HEADING_APPLY_MAX_BYTES,
+ HEADING_PROPOSAL_ROUTE, HEADING_PROPOSAL_PROFILE, HEADING_PROPOSAL_MAX_BYTES } from '../../src/projects/heading-proposal.dto';
 import { SHELL_WRITE } from '../../src/projects/site-shell.dto';
 import { SITE_WRITE } from '../../src/projects/site-manifest.dto';
 import { ADD_WEB_PAGE_DOCUMENT, LIST_WEB_PAGE_DOCUMENTS, READ_WEB_PAGE, isWebPageSave, WEB_PAGE_DOCUMENT_LIMIT } from '../../src/projects/web-page-repository.dto';
@@ -40,7 +44,10 @@ export interface CRequestDiagnostic {
 export interface CTestOptions {readonly main?:string;readonly ledger?:string;readonly sessions?:CTestSessions;readonly diagnostics?:{
   readonly onQueued?:()=>void;
   readonly record:(entry:CRequestDiagnostic)=>void;
- };readonly beforeDispatch?:()=>Promise<void>;readonly beforeDelivery?:()=>Promise<void>;readonly fault?:()=>CJob['fault'];readonly dropCommittedOnce?:boolean;readonly webPageProfile?:{readonly assets?:ReadonlyMap<string,CWebAsset>;readonly dropEditResponseOnce?:boolean;readonly dropSiteResponseOnce?:boolean;readonly dropShellResponseOnce?:boolean;readonly port?:number;readonly workspace?:true;readonly site?:true;readonly components?:true;readonly browserAccess?:{readonly claim:(code:string)=>string|null;readonly resolve:(handle:string)=>string|null;readonly revoke?:(handle:string)=>void;
+ };readonly beforeDispatch?:()=>Promise<void>;readonly beforeDelivery?:()=>Promise<void>;readonly fault?:()=>CJob['fault'];readonly dropCommittedOnce?:boolean;readonly webPageProfile?:{readonly assets?:ReadonlyMap<string,CWebAsset>;readonly dropEditResponseOnce?:boolean;readonly dropSiteResponseOnce?:boolean;readonly dropShellResponseOnce?:boolean;readonly port?:number;readonly workspace?:true;readonly site?:true;readonly components?:true;readonly headingProposal?:{
+  readonly parse:typeof parseHeadingProposal;readonly propose:ReturnType<typeof createPilotHeadingProposal>;
+  readonly approval?:ReturnType<typeof createHeadingApproval>;
+ };readonly browserAccess?:{readonly claim:(code:string)=>string|null;readonly resolve:(handle:string)=>string|null;readonly revoke?:(handle:string)=>void;
   readonly devPassword?:{readonly verify:(password:Uint8Array)=>Promise<'ok'|'denied'|'limited'|'unconfigured'>;readonly grantOwner:()=>string|null};
  };};}
 /** No real auth, API routes or DATA_DIR: explicit disposable TEST bootstrap and loopback only. */
@@ -52,6 +59,7 @@ export async function startCTestHttp(options:CTestOptions={}) {
  const browserAccess=workspace?web?.browserAccess:undefined;
  const site=workspace&&web?.site===true;
  const components=site&&web?.components===true;
+ const headingProposal=components?web?.headingProposal:undefined;
  const profile=components?'site-components-v1':site?'site-v1':workspace?'workspace-v1':web?true:undefined;
  const scope=workspace?WEB_PAGE_WORKSPACE_HTTP_SCOPE:web?WEB_PAGE_HTTP_SCOPE:'C_TEST_ONLY';
  const main=options.main?adoptBTestVolume(options.main):createBTestVolume('main'),volume=options.ledger?adoptBTestVolume(options.ledger):createBTestVolume('ledger'),ledger=new BTestLedger(volume),sessions=options.sessions??new CTestSessions();
@@ -135,6 +143,13 @@ export async function startCTestHttp(options:CTestOptions={}) {
    if(req.headers.host!==origin.slice(7)||req.headers.forwarded||Object.keys(req.headers).some(k=>k.startsWith('x-forwarded-'))||req.headers.origin&&req.headers.origin!==origin)cFail(403,'C_ORIGIN');
    const target=req.url??'';let query:CQuery|null=null,mode:CJob['mode']='command',operation:CJob['operation'];
    const sessionRoute=WEB_PAGE_WORKSPACE_HTTP_PATH+'/session/';
+   const requestingProposal=Boolean(headingProposal&&target===HEADING_PROPOSAL_ROUTE);
+   const approvalGate=headingProposal?.approval;
+   const applying=Boolean(approvalGate&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/commands/'+HEADING_APPLY);
+   const checkingApproval=Boolean(approvalGate&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/status/'+HEADING_APPLY);
+   const recoveringApproval=Boolean(approvalGate&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/recovery/'+HEADING_APPLY);
+   const approvalRequest=applying||checkingApproval||recoveringApproval;
+   const bodyLimit=requestingProposal?HEADING_PROPOSAL_MAX_BYTES:approvalRequest?HEADING_APPLY_MAX_BYTES:P.bodyBytes;
    if(browserAccess&&target===sessionRoute+'dev-password'){
     if(req.method==='GET'){
      if(req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')cFail(400,'C_GET_BODY');
@@ -202,26 +217,36 @@ export async function startCTestHttp(options:CTestOptions={}) {
    }
    if(req.method==='GET'&&!web){query=readCQuery(target);operation=query.operation;mode='read';if(req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')cFail(400,'C_GET_BODY');}
    else if(req.method==='POST'){
-    const match=web
-     ? (workspace
-       ? /^\/c-test\/web-page\/v2\/(commands|status|recovery)\/([a-z0-9-]+)$/.exec(target)
-       : /^\/c-test\/web-page\/v1\/(commands|status)\/([a-z0-9-]+)$/.exec(target))
-     : /^\/c-test\/v1\/(commands|status)\/([a-z-]+)$/.exec(target);
-    if(!match)cFail(400,'C_TARGET');
     let decoder:string=PROJECT_INGEST_TEST_PROFILE.id;
-    mode=match[1]==='recovery'?'recover':match[1]==='status'?'reconcile':'command';
-    if(web){
-     if(!isCWebOperation(match[2],workspace,site,components))cFail(400,'C_TARGET');
-     operation=match[2];if(mode!=='command'&&!isCWebWrite(operation))cFail(400,'C_OPERATION');
-     browserWrite=Boolean(browserAccess)&&mode==='command'&&isCWebWrite(operation);
-     decoder=webDecoder(operation)??decoder;
+    if(requestingProposal){
+     operation=READ_WEB_PAGE;
+     decoder=HEADING_PROPOSAL_PROFILE;
+    }else if(approvalRequest){
+     operation=READ_WEB_PAGE;
+     mode=recoveringApproval?'recover':checkingApproval?'reconcile':'command';
+     browserWrite=Boolean(browserAccess)&&applying;
+     decoder=HEADING_APPLY_PROFILE;
     }else{
-     if(!isCOperation(match[2]))cFail(400,'C_TARGET');
-     operation=match[2];if(mode==='reconcile'&&!isCWrite(operation))cFail(400,'C_OPERATION');
-     if(['read-project','list-projects','list-revisions'].includes(operation))cFail(405,'C_USE_GET');
+     const match=web
+      ? (workspace
+        ? /^\/c-test\/web-page\/v2\/(commands|status|recovery)\/([a-z0-9-]+)$/.exec(target)
+        : /^\/c-test\/web-page\/v1\/(commands|status)\/([a-z0-9-]+)$/.exec(target))
+      : /^\/c-test\/v1\/(commands|status)\/([a-z-]+)$/.exec(target);
+     if(!match)cFail(400,'C_TARGET');
+     mode=match[1]==='recovery'?'recover':match[1]==='status'?'reconcile':'command';
+     if(web){
+      if(!isCWebOperation(match[2],workspace,site,components))cFail(400,'C_TARGET');
+      operation=match[2];if(mode!=='command'&&!isCWebWrite(operation))cFail(400,'C_OPERATION');
+      browserWrite=Boolean(browserAccess)&&mode==='command'&&isCWebWrite(operation);
+      decoder=webDecoder(operation)??decoder;
+     }else{
+      if(!isCOperation(match[2]))cFail(400,'C_TARGET');
+      operation=match[2];if(mode==='reconcile'&&!isCWrite(operation))cFail(400,'C_OPERATION');
+      if(['read-project','list-projects','list-revisions'].includes(operation))cFail(405,'C_USE_GET');
+     }
     }
     if(req.headers.origin!==origin)cFail(403,'C_ORIGIN');if(req.headers['x-test-decoder-profile']!==decoder)cFail(422,'C_PROFILE');if(!['application/json','application/json; charset=utf-8'].includes(String(req.headers['content-type']))||req.headers['content-encoding']&&req.headers['content-encoding']!=='identity')cFail(415,'C_MEDIA');
-    const length=req.headers['content-length'];if(length!==undefined&&(!/^(0|[1-9][0-9]*)$/.test(length)||Number(length)>P.bodyBytes))cFail(413,'C_BODY');if(req.headers['transfer-encoding']&&req.headers['transfer-encoding']!=='chunked')cFail(400,'C_FRAMING');
+    const length=req.headers['content-length'];if(length!==undefined&&(!/^(0|[1-9][0-9]*)$/.test(length)||Number(length)>bodyLimit))cFail(413,'C_BODY');if(req.headers['transfer-encoding']&&req.headers['transfer-encoding']!=='chunked')cFail(400,'C_FRAMING');
    }else cFail(405,'C_METHOD');
    if(options.diagnostics&&!web&&(operation==='create-project'||operation==='update-metadata')){
     diagnosticOperation=operation;
@@ -242,12 +267,42 @@ export async function startCTestHttp(options:CTestOptions={}) {
     }:undefined);
    }finally{if(queuedAt!==undefined)queueMs=Math.round(performance.now()-queuedAt);}
    if(!sessions.current(token,lease))cFail(401,'C_SESSION');
-   const bytes=mode==='read'?new Uint8Array(0):await readBody(req,controller,P.bodyBytes);
+   const bytes=mode==='read'?new Uint8Array(0):await readBody(req,controller,bodyLimit);
+   const proposal=requestingProposal?headingProposal?.parse(bytes):undefined;
+   if(proposal?.kind==='invalid')cFail(400,'C_COMMAND');
+   if(proposal?.kind==='unsupported-prompt'){
+    send(res,422,JSON.stringify({scope,result:{kind:'rejected',code:'UNSUPPORTED_PROMPT'}}));return;
+   }
    await wait(options.beforeDispatch,signal);if(!sessions.current(token,lease))cFail(401,'C_SESSION');if(signal.aborted)cFail(504,'C_TIMEOUT');
    if(web&&(!repository.current()||ledger.meta().mode!=='ACTIVE'))cFail(503,'C_RECOVERY');
+   const worker=(operation:CJob['operation'],mode:CJob['mode'],bytes:Uint8Array, fault:CJob['fault'])=>runCTestWorker({
+    main:main.directory,ledger:volume.directory,account:lease.account,expires:lease.expires,state:lease.state,
+    operation,mode,bytes,project:query?.project??null,target:query?.target??'',fault,webPageProfile:profile,
+    diagnostic:diagnosticOperation?true:undefined,
+   },signal);
+   let workerBytes=proposal?.kind==='read'?proposal.bytes:bytes;
+   if(approvalGate&&approvalRequest){
+    const approval=approvalGate.inspect(bytes,lease.account,!applying);
+    if(!approval)cFail(400,'C_COMMAND');
+    if(applying&&approval.expired){
+     send(res,422,JSON.stringify({scope,result:{kind:'invalid',code:'APPROVAL_EXPIRED'}}));return;
+    }
+    const read=JSON.parse((await worker(READ_WEB_PAGE,'command',readHeadingPage(approval.ticket.pin),'none')).body);
+    if(!sessions.current(token,lease))cFail(401,'C_SESSION');
+    if(!cRecord(read))cFail(503,'C_INTERNAL');
+    if(read.kind==='denied')cFail(403,'C_ACCESS');
+    if(read.kind!=='web-page')cFail(503,'C_RECOVERY');
+    const approved=approvalGate.command(approval,read);
+    if(!approved)cFail(400,'C_COMMAND');
+    if(applying&&Date.now()>=approval.ticket.expiresAt){
+     send(res,422,JSON.stringify({scope,result:{kind:'invalid',code:'APPROVAL_EXPIRED'}}));return;
+    }
+    operation=approved.operation;
+    workerBytes=approved.bytes;
+   }
    transactionStage='worker-dispatched';
    if(diagnosticOperation==='update-metadata'&&mode==='command')cas='undetermined';
-   const reply=await runCTestWorker({main:main.directory,ledger:volume.directory,account:lease.account,expires:lease.expires,state:lease.state,operation,mode,bytes,project:query?.project??null,target:query?.target??'',fault:options.fault?.()??'none',webPageProfile:profile,diagnostic:diagnosticOperation?true:undefined},signal);
+   const reply=await worker(operation,mode,workerBytes,options.fault?.()??'none');
    if(reply.diagnostic){transactionStage=reply.diagnostic.stage;sqlite=reply.diagnostic.sqlite;}
    const result:unknown=JSON.parse(reply.body);if(!cRecord(result)||typeof result.kind!=='string')cFail(503,'C_INTERNAL');
    if(diagnosticOperation==='update-metadata'&&mode==='command'){
@@ -283,6 +338,25 @@ export async function startCTestHttp(options:CTestOptions={}) {
    // Recheck before even computing cursor/output diagnostics after an await.
    if(!canDeliver())cFail(401,'C_SESSION');
    if(web&&(!repository.current()||ledger.meta().mode!=='ACTIVE'))cFail(503,'C_RECOVERY');
+   if(proposal?.kind==='read'&&headingProposal){
+    const revision=proposal.pin.projectRevision;
+    const fresh=()=>repository.matchesActiveProjectHead(delivery.accountId,revision.projectId,revision.id,revision.integrity.value);
+    const stale={kind:'rejected',code:'STALE_BASE'} as const;
+    const suggested=fresh()?await headingProposal.propose(proposal.pin,result):stale;
+    if(!canDeliver())cFail(401,'C_SESSION');
+    if(!repository.current()||ledger.meta().mode!=='ACTIVE')cFail(503,'C_RECOVERY');
+    if(signal.aborted)cFail(504,'C_TIMEOUT');
+    let checked=fresh()?suggested:stale;
+    if(checked.kind==='proposal'&&approvalGate){
+     const ticket=approvalGate.issue(delivery.accountId,checked,result);
+     if(!ticket)checked={kind:'rejected',code:'INVALID_CANDIDATE'};
+     else {
+      send(res,200,JSON.stringify({scope,result:{...checked,ticket}}));return;
+     }
+    }
+    send(res,checked.kind==='proposal'?200:checked.code==='STALE_BASE'?409:422,JSON.stringify({scope,result:checked}));
+    return;
+   }
    const body=query?pages.page(delivery.accountId,query,reply.body,JSON.stringify(ledger.meta())):reply.body;
    const output='{"scope":'+JSON.stringify(scope)+',"result":'+body+'}';if(Buffer.byteLength(output)>(operation===LIST_WEB_PAGE_DOCUMENTS?WEB_PAGE_WORKSPACE_OUTPUT_BYTES:P.outputBytes))cFail(503,'C_OUTPUT');
    if(!canDeliver())cFail(401,'C_SESSION');if(signal.aborted)cFail(504,'C_TIMEOUT');

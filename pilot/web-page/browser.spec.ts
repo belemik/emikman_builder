@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { WEB_PAGE_WORKSPACE_HTTP_SCOPE } from '../../server/projects/c-test-web-page-policy';
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test';
 import { provisionDevPassword } from './dev-password';
+import { HEADING_APPLY, HEADING_APPLY_PROFILE, HEADING_PROPOSAL_PROFILE, HEADING_PROPOSAL_ROUTE } from '../../src/projects/heading-proposal.dto';
+import { WEB_PAGE_COMMAND_VERSION, WEB_PAGE_WORKSPACE_COMMAND_VERSION } from '../../src/projects/web-page-repository.dto';
 
 type Info = { url: string; credentials: string; state: string; pid: number };
 type Instance = { info: Info; close: () => Promise<void> };
@@ -2276,6 +2278,112 @@ test('mixed WebPage versions keep the shell and page A pin while page B recovers
   } finally { await cleanup(children); }
 });
 
+for (const width of [1440,390,320]) {
+  test('Fake AI reads the selected revision and preserves a local draft on ' + width, async ({ page }, info) => {
+    const children: Instance[] = [];
+    try {
+      await page.setViewportSize({width,height:900});
+      const server=await start(children,['--fake-ai']);
+      await enter(page,server);
+      await create(page);
+      const nav=page.getByRole('navigation',{name:'Страницы проекта'});
+      const first='День открытых мастерских';
+      const second='Вторая страница события';
+      if (width<=800) await page.getByRole('button',{name:'Слои',exact:true}).click();
+      await page.getByRole('navigation',{name:'Слои страницы'}).getByRole('button',{name:'Hero',exact:true}).click();
+      const inspector=width<=800?page.getByRole('dialog',{name:'Inspector'}):page.getByRole('complementary',{name:'Inspector WebPage'});
+      await inspector.getByLabel(/^Заголовок/).fill('Мой неприменённый ввод');
+      if(width<=800) await page.keyboard.press('Escape');
+      const original={ revision:await page.getByTestId('pilot-revision').textContent(), digest:await page.getByTestId('pilot-digest').textContent() };
+      const writes:string[]=[];
+      page.on('request', req => { if (/\/commands\/(?:save|create|add)-/.test(req.url())) writes.push(req.url()); });
+      const button=page.getByRole('button',{name:'AI Chat',exact:true});
+      await button.press('Enter');
+      const chat=page.getByRole('dialog',{name:'AI Chat'});
+      const prompt=chat.getByLabel('Запрос');
+      await expect(prompt).toBeFocused();
+      await expect(chat).toContainText(first);
+      await prompt.fill('Измени программу');
+      const submit=chat.getByRole('button',{name:'Получить предложение'});
+      await submit.click();
+      await expect(chat.getByRole('alert')).toContainText('Воспользуйтесь примером запроса');
+      await chat.getByRole('button',{name:'Использовать пример'}).click();
+      const reply=page.waitForResponse(r=>r.url().endsWith('/proposals/hero-heading-v1')&&r.ok());
+      await submit.click();
+      const wire=(await (await reply).json()).result;
+      expect(wire.pin.documentRevisionId).toBe(original.revision);
+      expect(wire.pin.sha256).toBe(original.digest);
+      const diff=chat.getByRole('region',{name:'Предложение'});
+      await expect(diff).toContainText('/hero/heading');
+      await expect(diff).toContainText(first);
+      await expect(diff).toContainText('Открытые мастерские: программа дня');
+      await expect(chat.getByRole('status')).toContainText('Валидация пройдена');
+      await expect(chat.getByRole('button',{name:/Применить|Сохранить/})).toHaveCount(0);
+      await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await evidence(page,info,'fake-ai-heading-'+width);
+      await page.keyboard.press('Escape');
+      await expect(button).toBeFocused();
+      expect(writes).toHaveLength(0);
+      await expect(page.getByTestId('pilot-revision')).toHaveText(original.revision!);
+      await expect(page.getByTestId('pilot-digest')).toHaveText(original.digest!);
+      if(width<=800) await page.getByRole('button',{name:'Inspector',exact:true}).click();
+      await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Мой неприменённый ввод');
+      if(width<=800) await page.keyboard.press('Escape');
+      await nav.getByRole('button',{name:'Добавить страницу'}).click();
+      await expect(nav.getByRole('button',{name:second})).toHaveAttribute('aria-current','page');
+      await button.click();
+      await expect(chat).toContainText(second);
+      await expect(chat.getByRole('region',{name:'Предложение'})).toHaveCount(0);
+      await chat.getByRole('button',{name:'Использовать пример'}).click();
+      await submit.click();
+      await expect(chat.getByRole('region',{name:'Предложение'})).toContainText(second+' · программа');
+    } finally { await cleanup(children); }
+  });
+}
+
+test('Fake AI discards the late UI response and rejects a project revision changed in another tab', async ({ page,browser }) => {
+  const children:Instance[]=[];
+  try {
+    const server=await start(children,['--fake-ai']);
+    await enter(page,server);
+    await create(page);
+    const button=page.getByRole('button',{name:'AI Chat',exact:true});
+    const chat=page.getByRole('dialog',{name:'AI Chat'});
+    await expect(page.getByTestId('pilot-revision')).not.toBeEmpty();
+    let seen!:()=>void;
+    const held=new Promise<void>(resolve=>{seen=resolve;});
+    let release!:()=>void;
+    const wait=new Promise<void>(resolve=>{release=resolve;});
+    await page.route('**/proposals/hero-heading-v1',async route=>{
+      const origin=await route.fetch();
+      seen();
+      await wait;
+      await route.fulfill({ response:origin }).catch(()=>{});
+    },{times:1});
+    try {
+      await button.click();
+      await chat.getByRole('button',{name:'Использовать пример'}).click();
+      await chat.getByRole('button',{name:'Получить предложение'}).click();
+      await held;
+      await chat.getByRole('button',{name:'Закрыть'}).click();
+      await expect(chat).toHaveCount(0);
+    } finally { release(); }
+    const other=await browser.newPage();
+    await enter(other,server);
+    await other.getByRole('region',{name:'Мои документы'}).getByRole('button',{name:'День открытых мастерских'}).click();
+    await edit(other,'Сохранено во второй вкладке');
+    await other.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await expect(other.getByTestId('storage-status')).toHaveText('Сохранено');
+    await button.click();
+    await expect(chat.getByRole('region',{name:'Предложение'})).toHaveCount(0);
+    await chat.getByRole('button',{name:'Использовать пример'}).click();
+    await chat.getByRole('button',{name:'Получить предложение'}).click();
+    await expect(chat.getByRole('alert')).toContainText('Ревизия изменилась');
+    await expect(chat.getByRole('region',{name:'Предложение'})).toHaveCount(0);
+    await other.close();
+  } finally { await cleanup(children); }
+});
+
 const openLibrary = (page: Page) => page.getByRole('main', { name:'Мои проекты' });
 async function libraryCreate(page: Page, title: string) {
   await page.getByRole('button',{name:'Создать проект',exact:true}).click();
@@ -2284,9 +2392,273 @@ async function libraryCreate(page: Page, title: string) {
   await dialog.getByRole('button',{name:'Создать',exact:true}).click();
   await expect(openLibrary(page).getByRole('button',{name:'Открыть проект '+title,exact:true})).toBeVisible();
 }
-const libraryFlags=['--project-library'] as const;
+const libraryFlags=['--project-library','--fake-ai'] as const;
+const safeFlags=[...libraryFlags, '--safe-apply'] as const;
+const pilotPath='/c-test/web-page/v2';
+const applyPath=pilotPath+'/commands/'+HEADING_APPLY;
+const receiptPath=pilotPath+'/status/'+HEADING_APPLY;
 
-test('Workspace creates, searches and reopens a live project while keeping drafts and revision pins', async ({ page,browser },info) => {
+async function requestProposal(page: Page) {
+  await page.getByRole('button',{name:'AI Chat',exact:true}).click();
+  const chat=page.getByRole('dialog',{name:'AI Chat'});
+  await chat.getByRole('button',{name:'Использовать пример'}).click();
+  await chat.getByRole('button',{name:'Получить предложение'}).press('Enter');
+  await expect(chat.getByRole('region',{name:'Предложение'})).toBeVisible();
+  return chat;
+}
+
+async function openLibraryProject(page: Page, title: string) {
+  await openLibrary(page).getByRole('button',{name:'Открыть проект '+title,exact:true}).click();
+  await expect(page.getByTestId('pilot-revision')).not.toBeEmpty();
+}
+
+async function apiCommand(pilot: Instance, path: string, decoder: string, handle: string, value: unknown) {
+  return fetch(pilot.info.url+path,{method:'POST',headers:{Origin:pilot.info.url, Authorization:'Bearer '+handle,
+    'Content-Type':'application/json','x-test-decoder-profile':decoder},body:JSON.stringify(value)});
+}
+
+async function apiLogin(pilot: Instance, role: 'owner' | 'foreign' = 'owner'): Promise<string> {
+  const secret = role === 'owner' ? fixturePassword : JSON.parse(readFileSync(pilot.info.credentials,'utf8')).foreignCode;
+  const endpoint = role === 'owner' ? 'dev-password' : 'claim';
+  const response = await fetch(pilot.info.url+pilotPath+'/session/'+endpoint,{
+    method:'POST',headers:{Origin:pilot.info.url,'Content-Type':'text/plain'},body:secret,
+  });
+  expect(response.status).toBe(200);
+  return (await response.json()).handle;
+}
+
+test('Safe Apply changes only exact heading bytes and reconciles the same approval after restart', async ({ page }) => {
+  const children:Instance[]=[];
+  try {
+    let pilot=await start(children,safeFlags);
+    let owner=await apiLogin(pilot);
+    const payload=JSON.stringify(JSON.parse(readFileSync(new URL('../../tests/fixtures/web-page/event.valid.json',import.meta.url),'utf8')),null,2)+'\n';
+    const write=await apiCommand(pilot,pilotPath+'/commands/create-web-page-project-v1',WEB_PAGE_WORKSPACE_COMMAND_VERSION,owner,{
+      dtoVersion:WEB_PAGE_WORKSPACE_COMMAND_VERSION,idempotencyKey:crypto.randomUUID(),payload,
+    });
+    expect(write.status).toBe(200);
+    const created=(await write.json()).result.receipt;
+    const input={ profile:HEADING_PROPOSAL_PROFILE,projectRevision:created.revision,
+      documentId:created.document.documentId,documentRevisionId:created.document.revisionId,
+      sha256:created.document.sha256,prompt:'Предложи новый заголовок' };
+    const proposed=await apiCommand(pilot,HEADING_PROPOSAL_ROUTE,HEADING_PROPOSAL_PROFILE,owner,input);
+    expect(proposed.status).toBe(200);
+    const {ticket,scopeDiff}=(await proposed.json()).result;
+    const approved={ticket,approved:true};
+    const apply=(data: unknown, handle=owner, path=applyPath)=>apiCommand(pilot,path,HEADING_APPLY_PROFILE,handle,data);
+    expect((await apply({ticket,approved:false})).status).toBe(400);
+    expect((await apply({ticket,approved:true,heading:'Другое значение'})).status).toBe(400);
+    const [proof,signature]=ticket.split('.');
+    const altered=JSON.parse(Buffer.from(proof,'base64url').toString());
+    altered.scopeDiff.after='Подменённый заголовок';
+    expect((await apply({ticket:Buffer.from(JSON.stringify(altered)).toString('base64url')+'.'+signature,approved:true})).status).toBe(400);
+    const foreign=await apiLogin(pilot,'foreign');
+    expect((await apply(approved,foreign)).status).toBe(400);
+    expect((await apply(approved,foreign,receiptPath)).status).toBe(403);
+    const revoked=await apiLogin(pilot);
+    expect((await fetch(pilot.info.url+pilotPath+'/session/logout',{
+      method:'POST',headers:{Origin:pilot.info.url,Authorization:'Bearer '+revoked},
+    })).status).toBe(200);
+    expect((await apply(approved,revoked)).status).toBe(401);
+    expect((await apply(approved,owner,receiptPath)).status).toBe(503);
+    const commit=await apply(approved);
+    expect(commit.status).toBe(200);
+    const receipt=(await commit.json()).result.receipt;
+    expect(receipt.replayed).toBe(false);
+    expect(receipt.parentRevisionId).toBe(created.revision.id);
+    const replay=await apply(approved);
+    expect(replay.status).toBe(200);
+    expect((await replay.json()).result.receipt).toEqual({...receipt,replayed:true});
+    expect((await apiCommand(pilot,HEADING_PROPOSAL_ROUTE,HEADING_PROPOSAL_PROFILE,owner,input)).status).toBe(409);
+    await pilot.close();
+    pilot=await start(children,[...safeFlags,'--resume',pilot.info.state]);
+    owner=await apiLogin(pilot);
+    const restored=await apply(approved,owner,receiptPath);
+    expect(restored.status).toBe(200);
+    expect((await restored.json()).result.receipt).toEqual({...receipt,replayed:true});
+    const read=await apiCommand(pilot,pilotPath+'/commands/read-web-page-v1',WEB_PAGE_COMMAND_VERSION,owner,{
+      dtoVersion:WEB_PAGE_COMMAND_VERSION,projectId:receipt.revision.projectId,revision:receipt.revision,documentId:created.document.documentId,
+    });
+    expect(read.status).toBe(200);
+    const saved=(await read.json()).result.document;
+    const expected=payload.replace(JSON.stringify(scopeDiff.before),JSON.stringify(scopeDiff.after));
+    expect(Buffer.from(saved.payload,'base64').toString()).toBe(expected);
+    expect(saved.sha256).toBe(createHash('sha256').update(expected).digest('hex'));
+    await enter(page,pilot);
+    await openLibraryProject(page,scopeDiff.after);
+    await expect(page.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+  } finally { await cleanup(children); }
+});
+
+test('Safe Apply needs both UI decisions and preserves foreign project, sibling and same-page drafts', async ({page,browser})=>{
+  const children:Instance[]=[];
+  try{
+    const pilot=await start(children,safeFlags);
+    await enter(page,pilot);
+    const first='Первый проект Safe Apply', second='Вторая страница события', independent='Независимый проект';
+    await libraryCreate(page,first);
+    await libraryCreate(page,independent);
+    const other=await browser.newPage();
+    await enter(other,pilot);
+    await openLibraryProject(other,independent);
+    await edit(other,'Ручная правка соседнего проекта');
+    const outsidePin=await other.getByTestId('pilot-revision').textContent();
+    await openLibraryProject(page,first);
+    const nav=page.getByRole('navigation',{name:'Страницы проекта'});
+    await nav.getByRole('button',{name:'Добавить страницу'}).click();
+    await expect(nav.getByRole('button',{name:second,exact:true})).toHaveAttribute('aria-current','page');
+    await edit(page,'Ручная правка соседней страницы');
+    const sibling={id:await page.getByTestId('pilot-revision').textContent(),digest:await page.getByTestId('pilot-digest').textContent()};
+    await nav.getByRole('button',{name:first,exact:true}).click();
+    await page.getByRole('button',{name:'К Workspace'}).click();
+    const resumed=openLibrary(page).getByRole('region',{name:'Открытая Studio'});
+    await expect(resumed).toContainText('Проект: Тестовая страница события');
+    await expect(resumed).toContainText('Страница: '+first);
+    await resumed.getByRole('button',{name:'Продолжить в Studio'}).click();
+    const writes:string[]=[];
+    page.on('request',req=>{if(req.url().endsWith(applyPath)) writes.push(req.postData()??'');});
+    const layers=page.getByRole('navigation',{name:'Слои страницы'});
+    const inspector=page.getByRole('complementary',{name:'Inspector WebPage'});
+    await layers.getByRole('button',{name:'Hero',exact:true}).click();
+    await inspector.getByLabel(/^Заголовок/).fill('Ручная правка целевого заголовка');
+    let chat=await requestProposal(page);
+    await expect(chat.getByRole('alert')).toContainText('ручная правка');
+    await expect(chat.getByRole('button',{name:'Принять предложение'})).toBeDisabled();
+    await chat.getByRole('button',{name:'Отклонить предложение'}).click();
+    await expect(chat.getByRole('status')).toContainText('Предложение отклонено');
+    await chat.getByRole('button',{name:'Закрыть'}).click();
+    expect(writes).toHaveLength(0);
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Ручная правка целевого заголовка');
+    await inspector.getByLabel(/^Заголовок/).fill(first);
+    await inspector.getByLabel(/^Основной текст/).fill('Неприменённый ручной текст Hero');
+    chat=await requestProposal(page);
+    await chat.getByRole('button',{name:'Принять предложение'}).press('Enter');
+    expect(writes).toHaveLength(0);
+    const save=chat.getByRole('button',{name:'Применить и сохранить'});
+    await expect(save).toBeFocused();
+    await save.press('Enter');
+    await expect(page.getByTestId('storage-status')).toContainText('Заголовок AI сохранён');
+    expect(writes).toHaveLength(1);
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue(first+' · программа');
+    await expect(inspector.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый ручной текст Hero');
+    await nav.getByRole('button',{name:second,exact:true}).click();
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Ручная правка соседней страницы');
+    await expect(page.getByTestId('pilot-revision')).toHaveText(sibling.id!);
+    await expect(page.getByTestId('pilot-digest')).toHaveText(sibling.digest!);
+    await expect(other.getByRole('complementary',{name:'Inspector WebPage'}).getByLabel(/^Заголовок/)).toHaveValue('Ручная правка соседнего проекта');
+    await expect(other.getByTestId('pilot-revision')).toHaveText(outsidePin!);
+    await other.close();
+  }finally{await cleanup(children);}
+});
+
+test('Safe Apply permits only manual retry after queue rejection and reconciles a lost reply while preserving a newer draft', async ({page})=>{
+  const children:Instance[]=[];
+  try {
+    const pilot=await start(children,[...safeFlags,'--test-drop-edit']);
+    await enter(page,pilot);
+    const name='Заголовок эксперимента';
+    await libraryCreate(page,name);
+    await openLibraryProject(page,name);
+    const status=page.getByTestId('storage-status');
+    const writes:string[]=[], checks:string[]=[];
+    page.on('request',request=>{
+      if(request.url().endsWith(applyPath)) writes.push(request.postData()??'');
+      if(request.url().endsWith(receiptPath)) checks.push(request.postData()??'');
+    });
+    await page.route('**'+applyPath,route=>route.fulfill({status:503,json:{
+      scope:'C_WEB_PAGE_WORKSPACE_TEST_ONLY',error:'C_QUEUE',outcome:'NOT_ADMITTED',
+    }}),{times:1});
+    const chat=await requestProposal(page);
+    await chat.getByRole('button',{name:'Принять предложение'}).click();
+    await chat.getByRole('button',{name:'Применить и сохранить'}).click();
+    await expect(status).toContainText('Очередь занята');
+    expect(writes).toHaveLength(1);
+    expect(checks).toHaveLength(0);
+    await page.getByRole('button',{name:'Повторить сохранение предложения'}).press('Enter');
+    await expect(status).toContainText('Исход сохранения неизвестен');
+    const inspector=page.getByRole('complementary',{name:'Inspector WebPage'});
+    await page.getByRole('navigation',{name:'Слои страницы'}).getByRole('button',{name:'Hero',exact:true}).click();
+    await inspector.getByLabel(/^Заголовок/).fill('Новый заголовок после отправки');
+    await page.getByText('Повторная авторизация',{exact:true}).click();
+    await reauthorize(page,pilot);
+    await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+    await page.getByRole('button',{name:'Проверить receipt',exact:true}).press('Enter');
+    await expect(status).toContainText('Результат восстановлен по receipt');
+    await expect(status).toBeFocused();
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Новый заголовок после отправки');
+    expect(writes).toHaveLength(2);
+    expect(checks).toEqual([writes[0]]);
+    expect(writes[1]).toBe(writes[0]);
+  } finally { await cleanup(children); }
+});
+
+test('Safe Apply waits for a new explicit confirmation after a refused session', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    const pilot = await start(children, safeFlags);
+    await enter(page, pilot);
+    const title = 'Заголовок для повторного входа';
+    await libraryCreate(page, title);
+    await openLibraryProject(page, title);
+    const revision = await page.getByTestId('pilot-revision').textContent();
+    const writes: Array<string | null> = [];
+    page.on('request', request => {
+      if (request.url().endsWith(applyPath)) writes.push(request.postData());
+    });
+    await page.route('**'+applyPath, async route => {
+      const revoked = await fetch(pilot.info.url + pilotPath + '/session/logout', {
+        method: 'POST', headers: { Origin: pilot.info.url, Authorization: route.request().headers().authorization },
+      });
+      expect(revoked.status).toBe(200);
+      await route.continue();
+    }, { times: 1 });
+    const chat = await requestProposal(page);
+    await chat.getByRole('button', { name: 'Принять предложение' }).click();
+    const refused = page.waitForResponse(response => response.url().endsWith(applyPath));
+    await chat.getByRole('button', { name: 'Применить и сохранить' }).click();
+    const refusal = await refused;
+    expect(refusal.status()).toBe(401);
+    expect(await refusal.json()).toMatchObject({ error: 'C_SESSION', outcome: 'NOT_ADMITTED' });
+    const retry = page.getByRole('button', { name: 'Повторить сохранение предложения' });
+    await expect(retry).toBeDisabled();
+    await page.getByText('Повторная авторизация', { exact: true }).click();
+    await reauthorize(page, pilot);
+    await expect(retry).toBeEnabled();
+    await expect(page.getByTestId('pilot-revision')).toHaveText(revision!);
+    expect(writes).toHaveLength(1);
+    await retry.press('Enter');
+    await expect(page.getByTestId('storage-status')).toContainText('Заголовок AI сохранён');
+    await expect(page.getByTestId('pilot-revision')).not.toHaveText(revision!);
+    expect(writes).toEqual([writes[0], writes[0]]);
+  } finally { await cleanup(children); }
+});
+
+test('Safe Apply offers no overwrite when the project changes after proposal',async ({page,browser})=>{
+  const children:Instance[]=[];
+  try {
+    const pilot=await start(children,safeFlags);
+    await enter(page,pilot);
+    const name='Проект с конфликтом';
+    await libraryCreate(page,name);
+    await openLibraryProject(page,name);
+    const second=await browser.newPage();
+    await enter(second,pilot);
+    await openLibraryProject(second,name);
+    const chat=await requestProposal(page);
+    await chat.getByRole('button',{name:'Принять предложение'}).click();
+    await edit(second,'Сохранено в другой вкладке');
+    await second.getByRole('button',{name:'Сохранить',exact:true}).click();
+    await expect(second.getByTestId('storage-status')).toHaveText('Сохранено');
+    const blocked=page.waitForResponse(response=>response.url().endsWith(applyPath));
+    await chat.getByRole('button',{name:'Применить и сохранить'}).click();
+    expect((await blocked).status()).toBe(409);
+    await expect(page.getByTestId('storage-status')).toHaveText('Конфликт ревизий');
+    await expect(page.getByRole('button',{name:'Проверить receipt'})).toHaveCount(0);
+    await second.close();
+  }finally{await cleanup(children);}
+});
+
+test('Workspace creates, searches and reopens a live project while keeping drafts, AI and revision pins', async ({ page,browser },info) => {
   const children:Instance[]=[];
   try {
     const first=await start(children,libraryFlags);
@@ -2324,6 +2696,15 @@ test('Workspace creates, searches and reopens a live project while keeping draft
     await workspace.getByRole('button',{name:'Продолжить проект Подтверждённая мастерская',exact:true}).click();
     await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Черновик после сохранения');
     await expect(page.getByTestId('pilot-revision')).toHaveText(firstPin!);
+    const ai=page.getByRole('button',{name:'AI Chat',exact:true});
+    await ai.click();
+    const chat=page.getByRole('dialog',{name:'AI Chat'});
+    await chat.getByRole('button',{name:'Использовать пример'}).click();
+    const submit=chat.getByRole('button',{name:'Получить предложение'});
+    await submit.press('Enter');
+    await expect(chat.getByRole('region',{name:'Предложение'})).toContainText('Подтверждённая мастерская · программа');
+    await expect(submit).toBeFocused();
+    await page.keyboard.press('Escape');
     await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Черновик после сохранения');
     await inspector.getByRole('button',{name:'Применить',exact:true}).click();
     const write=page.waitForResponse(r=>r.url().endsWith('/commands/save-web-page-v1')&&r.ok());
@@ -2453,7 +2834,7 @@ test('Workspace retains the original receipt and newer draft after a lost save r
   } finally { await cleanup(children); }
 });
 
-const adoptionFlags=['--unified-workspace'] as const;
+const adoptionFlags=['--unified-workspace','--fake-ai'] as const;
 const libraryMain=(page:Page)=>page.locator('.lib-frame:not([hidden])');
 const visibleStudio=(page:Page)=>page.locator('[data-library-session]:not([hidden])');
 const openAdopted=(page:Page,title:string)=>libraryMain(page).getByRole('button',{name:'Открыть проект '+title,exact:true});
@@ -2522,6 +2903,12 @@ test('Unified Workspace adopts real project cards and preserves independent Hero
     const {receipt:B}=(await (await writeB).json()).result;
     await expect(view.getByTestId('pilot-digest')).toHaveText(B.document.sha256);
     expect(B.projectId).not.toBe(A.projectId);
+    await view.getByRole('button',{name:'AI Chat',exact:true}).click();
+    const chat=page.getByRole('dialog',{name:'AI Chat'});
+    await chat.getByRole('button',{name:'Использовать пример'}).click();
+    await chat.getByRole('button',{name:'Получить предложение'}).click();
+    await expect(chat.getByRole('region',{name:'Предложение'})).toContainText('Библиотека лекций · программа');
+    await page.keyboard.press('Escape');
     await view.getByRole('button',{name:'К Workspace'}).click();
     await lib.getByLabel('Состояние проекта').selectOption('all');
     await evidence(page,info,'unified-owner-library');
@@ -2579,6 +2966,140 @@ test('Unified Workspace shares the updated DEV lease and preserves a paused rece
     await expect(view.getByRole('complementary',{name:'Inspector WebPage'}).getByLabel(/^Заголовок/)).toHaveValue('Ввод поверх неизвестного исхода');
     expect(writes).toBe(1);
   } finally{await cleanup(children);}
+});
+
+test('Unified Workspace Safe Apply saves project B while keeping project A available beyond the list limit', async ({page,browser})=>{
+  const children:Instance[]=[];
+  const flags=[...adoptionFlags,'--safe-apply'] as const;
+  const manual='Проект A: Атлас', target='Проект B: Лаборатория';
+  const heading=target+' · программа';
+  try {
+    const server=await start(children,[...flags,'--test-drop-edit']);
+    await enter(page,server);
+    await createAdopted(page,manual);
+    await createAdopted(page,target);
+    const lib=libraryMain(page);
+    const view=visibleStudio(page);
+    const inspector=view.getByRole('complementary',{name:'Inspector WebPage'});
+    const storage=view.getByTestId('storage-status');
+    const back=()=>view.getByRole('button',{name:'К Workspace'}).click();
+    const resume=(name:string)=>lib.getByRole('region',{name:'Открытые Studio'})
+      .getByRole('button',{name:'Продолжить проект '+name,exact:true}).press('Enter');
+    const activeLocator=async()=>{
+      await view.getByText('Подтверждённая ревизия',{exact:true}).click();
+      return view.getByLabel('Ссылка на ревизию').inputValue();
+    };
+    await openAdopted(page,manual).click();
+    await expect(view.getByTestId('pilot-revision')).not.toBeEmpty();
+    const originalA={revision:await view.getByTestId('pilot-revision').textContent(),
+      digest:await view.getByTestId('pilot-digest').textContent(),locator:await activeLocator()};
+    await view.getByRole('button',{name:'Добавить секцию «Текст»'}).click();
+    await inspector.getByLabel(/^Заголовок секции/).fill('Применённый заголовок секции A');
+    await inspector.getByRole('button',{name:'Применить',exact:true}).click();
+    await inspector.getByLabel(/^Текст секции/).fill('Неприменённый текст секции A');
+    await back();
+    await openAdopted(page,target).click();
+    const locatorB=JSON.parse(await activeLocator());
+    const originalB=await view.getByTestId('pilot-revision').textContent();
+    const owner=await apiLogin(server);
+    async function readPayload(locator: typeof locatorB) {
+      const response=await apiCommand(server,pilotPath+'/commands/read-web-page-v1',WEB_PAGE_COMMAND_VERSION,owner,{
+        dtoVersion:WEB_PAGE_COMMAND_VERSION,projectId:locator.revision.projectId,...locator,
+      });
+      expect(response.status).toBe(200);
+      return Buffer.from((await response.json()).result.document.payload,'base64').toString('utf8');
+    }
+    const before=await readPayload(locatorB);
+    await view.getByRole('navigation',{name:'Слои страницы'}).getByRole('button',{name:'Hero',exact:true}).click();
+    await inspector.getByLabel(/^Основной текст/).fill('Независимый черновик основного текста B');
+    let writes=0;
+    page.on('request',request=>{if(request.url().endsWith(applyPath))writes++});
+    const chat=await requestProposal(page);
+    await chat.getByRole('button',{name:'Принять предложение'}).press('Enter');
+    expect(writes).toBe(0);
+    const originalWrite=page.waitForRequest(request=>request.url().endsWith(applyPath));
+    await chat.getByRole('button',{name:'Применить и сохранить'}).press('Enter');
+    const bytes=(await originalWrite).postData();
+    await expect(storage).toContainText('Исход сохранения неизвестен');
+    await expect(storage).toBeFocused();
+    await view.getByRole('navigation',{name:'Слои страницы'}).getByRole('button',{name:'Hero',exact:true}).click();
+    await inspector.getByLabel(/^Заголовок/).fill('Более свежий заголовок B');
+    await back();
+    await resume(manual);
+    await expect(inspector.getByLabel(/^Заголовок секции/)).toHaveValue('Применённый заголовок секции A');
+    await expect(inspector.getByLabel(/^Текст секции/)).toHaveValue('Неприменённый текст секции A');
+    await view.getByText('Повторная авторизация',{exact:true}).click();
+    await reauthorize(page,server);
+    await expect(view).toContainText('Сессия обновлена для владельца этой ревизии.');
+    await back();
+    await resume(target);
+    await expect(view.getByRole('heading',{level:1})).toBeFocused();
+    const recovery=page.waitForResponse(response=>response.url().endsWith(receiptPath)&&response.ok());
+    await view.getByRole('button',{name:'Проверить receipt'}).press('Enter');
+    const response=await recovery;
+    expect(response.request().postData()).toBe(bytes);
+    const {receipt}=(await response.json()).result;
+    await expect(storage).toContainText('Результат восстановлен по receipt');
+    await expect(storage).toBeFocused();
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Более свежий заголовок B');
+    await expect(inspector.getByLabel(/^Основной текст/)).toHaveValue('Независимый черновик основного текста B');
+    expect(receipt.parentRevisionId).toBe(locatorB.revision.id);
+    expect(receipt.document.revisionId).not.toBe(originalB);
+    await expect(view.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    expect(await readPayload({...locatorB,revision:receipt.revision}))
+      .toBe(before.replace(JSON.stringify(target),JSON.stringify(heading)));
+    expect(writes).toBe(1);
+    expect(bytes).not.toBeNull();
+    const replay=await apiCommand(server,applyPath,HEADING_APPLY_PROFILE,owner,JSON.parse(bytes!));
+    expect(replay.status).toBe(200);
+    expect((await replay.json()).result.receipt).toEqual({...receipt,replayed:true});
+
+    for (const pageCount of [8,8,8,7]) {
+      const created=await apiCommand(server,pilotPath+'/commands/create-web-page-project-v1',WEB_PAGE_WORKSPACE_COMMAND_VERSION,owner,{
+        dtoVersion:WEB_PAGE_WORKSPACE_COMMAND_VERSION,idempotencyKey:crypto.randomUUID(),payload:before,
+      });
+      expect(created.status).toBe(200);
+      let revision=(await created.json()).result.receipt.revision;
+      for (let count=1; count<pageCount; count++) {
+        const added=await apiCommand(server,pilotPath+'/commands/add-web-page-document-v1',WEB_PAGE_COMMAND_VERSION,owner,{
+          dtoVersion:WEB_PAGE_COMMAND_VERSION,projectId:revision.projectId,expectedRevision:revision,
+          documentId:null,payload:before,idempotencyKey:crypto.randomUUID(),
+        });
+        expect(added.status).toBe(200);
+        revision=(await added.json()).result.receipt.revision;
+      }
+    }
+    const listed=page.waitForResponse(reply=>reply.ok()&&reply.url().endsWith('/commands/list-web-page-documents-v1'));
+    await back();
+    const {documents,truncated}=(await (await listed).json()).result;
+    const aId=JSON.parse(originalA.locator).revision.projectId;
+    expect(truncated).toBe(true);
+    expect(documents).toHaveLength(32);
+    expect(documents.some((doc:{revision:{projectId:string}})=>doc.revision.projectId===aId)).toBe(false);
+    await expect(lib).toContainText('Показана часть документов');
+    await lib.getByRole('searchbox').fill('Исключить все карточки');
+    await expect(lib.locator('.lib-card')).toHaveCount(0);
+    await resume(manual);
+    await expect(inspector.getByLabel(/^Текст секции/)).toHaveValue('Неприменённый текст секции A');
+    await expect(view.getByTestId('pilot-revision')).toHaveText(originalA.revision!);
+    await expect(view.getByTestId('pilot-digest')).toHaveText(originalA.digest!);
+    await server.close();
+    const restarted=await start(children,[...flags,'--resume',server.info.state]);
+    const fresh=await browser.newPage();
+    await enter(fresh,restarted);
+    const freshLib=libraryMain(fresh);
+    await freshLib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Все проекты',exact:true}).click();
+    await openAdopted(fresh,heading).click();
+    await expect(visibleStudio(fresh).getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
+    await expect(visibleStudio(fresh).getByTestId('pilot-digest')).toHaveText(receipt.document.sha256);
+    await visibleStudio(fresh).getByRole('button',{name:'К Workspace'}).click();
+    await freshLib.getByText('Открыть историческую ревизию',{exact:true}).click();
+    await freshLib.getByLabel('Ссылка на ревизию').fill(originalA.locator);
+    await freshLib.getByRole('button',{name:'Открыть ревизию',exact:true}).click();
+    await expect(visibleStudio(fresh).getByTestId('pilot-revision')).toHaveText(originalA.revision!);
+    await expect(visibleStudio(fresh).getByTestId('pilot-digest')).toHaveText(originalA.digest!);
+    await fresh.close();
+  } finally { await cleanup(children); }
 });
 
 test('Unified Workspace retains Site Manifest and Site Shell on a live project',async({page})=>{
@@ -3393,7 +3914,7 @@ test('Studio resumes an interrupted first open and ignores the obsolete response
   } finally { await cleanup(children); }
 });
 
-test('Studio restores the pinned Preview route and document after repeated project switches', async ({page}) => {
+test('Studio restores the pinned Preview route and document after repeated project switches', async ({page},info) => {
   const children: Instance[] = [];
   try {
     await enter(page, await start(children, adoptionFlags));
@@ -3405,6 +3926,8 @@ test('Studio restores the pinned Preview route and document after repeated proje
     const added = page.waitForResponse(r=>r.url().endsWith('/commands/add-web-page-document-v1'));
     await nav.getByRole('button',{name:'Добавить страницу'}).click();
     const target = (await (await added).json()).result.receipt.document;
+    await edit(page,pageB,'Применённый текст атласа');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст атласа');
     await nav.getByRole('button',{name:'Структура сайта'}).click();
     const row = studio.getByRole('listitem').filter({has:page.locator('input[value="Вторая страница события"]')});
     await row.getByLabel('Slug').fill('routes');
@@ -3417,22 +3940,143 @@ test('Studio restores the pinned Preview route and document after repeated proje
     else await preview.getByLabel('Страница Preview').selectOption(target.documentId);
     const heading = preview.locator('article').getByRole('heading',{name:pageB,exact:true});
     await expect(heading).toBeVisible();
+    const atlas = await studio.getAttribute('data-library-session');
+    const attempts: string[] = [];
+    const snapshots = [];
     const writes: string[] = [];
-    page.on('request', r=>{ if (/\/commands\/(create|add|save)-/.test(r.url())) writes.push(r.url()); });
+    page.on('request', r=>{ if (/\/commands\/(apply|create|add|save)-/.test(r.url())) writes.push(r.url()); });
     for (let i=0; i<2; i++) {
       await studio.getByRole('button',{name:'К Workspace'}).click();
       await openAdopted(page,'Музей').click();
       if (i===0) await edit(page,'Черновик музея');
       await expect(studio.getByRole('region',{name:'Canvas WebPage'})).toContainText('Черновик музея');
+      snapshots.push({ project: await studio.getAttribute('data-library-session'), documentRevision: await studio.getByTestId('pilot-revision').textContent(), title: 'Музей', locator: JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue()), digest: await studio.getByTestId('pilot-digest').textContent() });
       await studio.getByRole('button',{name:'К Workspace'}).click();
+      if (i===0) {
+        await page.route('**'+navigationRead,async route=>{
+          if (route.request().postDataJSON().documentId !== target.documentId) return route.fallback();
+          attempts.push(route.request().postData()!);
+          if (attempts.length===1) return route.fulfill({status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_CAPACITY',outcome:'UNKNOWN_OUTCOME'}});
+          await route.fallback();
+        });
+      }
       await libraryMain(page).getByRole('button',{name:'Продолжить проект Атлас'}).press('Enter');
+      await expect(studio).toHaveAttribute('data-library-session',atlas!);
+      if (i===0) {
+        await expect(preview.getByRole('alert')).toContainText('Очередь чтения занята');
+        await expect(preview.getByRole('button',{name:'Редактировать эту страницу'})).toBeDisabled();
+        const retry=preview.getByRole('button',{name:'Повторить загрузку страницы'});
+        await retry.focus();
+        await expect(retry).toBeFocused();
+        expect(await retry.evaluate(el=>el.matches(':focus-visible') && getComputedStyle(el).outlineStyle !== 'none')).toBe(true);
+        expect(attempts).toHaveLength(1);
+        await retry.press('Enter');
+      }
       await expect(heading).toBeVisible();
+      if (i===0) expect(attempts).toEqual([attempts[0],attempts[0]]);
+      snapshots.push({project:atlas, locator:JSON.parse(attempts.at(-1)!), documentRevision:target.revisionId, digest:target.sha256, route:new URL(page.url()).hash});
       await expect(page).toHaveURL(/#\/routes$/);
     }
     await preview.getByRole('button',{name:'Редактировать эту страницу'}).press('Enter');
     await expect(studio.getByTestId('pilot-revision')).toHaveText(target.revisionId);
     expect(JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue()).documentId).toBe(target.documentId);
+    await expect(studio.getByTestId('pilot-digest')).toHaveText(target.sha256);
+    await expect(studio.getByRole('region',{name:'Canvas WebPage'})).toContainText('Применённый текст атласа');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст атласа');
     expect(writes).toEqual([]);
+    writeFileSync(info.outputPath('preview-retry.json'), JSON.stringify({snapshots,writes},null,2));
+  } finally { await cleanup(children); }
+});
+
+for (const transition of ['route', 'session', 'project'] as const) {
+  test('Preview isolates a late read after changing ' + transition, async ({ page }) => {
+    const children: Instance[] = [];
+    let release = () => {};
+    try {
+      const server = await start(children);
+      const { ids, docs } = await navigationSite(page, server, transition === 'project');
+      await openSitePreview(page);
+      const preview = page.getByRole('region', { name: 'Preview сайта' });
+      const edit = preview.getByRole('button', { name: 'Редактировать эту страницу' });
+      const retry = preview.getByRole('button', { name: 'Повторить загрузку страницы' });
+      let blocking = true;
+      let notify = () => {}, complete = () => {};
+      const received = new Promise<void>(resolve => { notify = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const delivered = new Promise<void>(resolve => { complete = resolve; });
+      await page.route('**' + navigationRead, async route => {
+        if (!blocking || route.request().postDataJSON().documentId !== ids[pageB]) return route.fallback();
+        blocking = false;
+        const response = await route.fetch();
+        expect(response.status()).toBe(200);
+        notify();
+        await held;
+        try {
+          if (transition === 'route') await route.fulfill({response});
+          else await route.fulfill({status:503,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_CAPACITY'}});
+        } finally { complete(); }
+      });
+      await preview.getByRole('link', {name:pageB,exact:true}).first().click();
+      await received;
+      await expect(edit).toBeDisabled();
+      if (transition === 'project') {
+        await page.getByRole('button',{name:'К Workspace',exact:true}).click();
+        await docs.getByRole('button',{name:'Другой проект',exact:true}).click();
+        await expect(page.getByRole('heading',{level:1,name:'Другой проект'})).toBeVisible();
+        release();
+        await delivered;
+        const ref = JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue());
+        expect(ref.documentId).toBe(ids.other);
+        expect(ref.revision.projectId).toBe(ids.otherProject);
+        await expect(page.getByText('Очередь чтения занята.',{exact:false})).toHaveCount(0);
+        return;
+      }
+      if (transition === 'route') {
+        await preview.getByRole('link', {name:pageC,exact:true}).first().click();
+      } else {
+        await page.getByText('Повторная авторизация',{exact:true}).click();
+        await reauthorize(page,server);
+        await expect(page.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      }
+      const title = transition === 'route' ? pageC : pageB;
+      const heading = preview.locator('article').getByRole('heading', {name:title,exact:true});
+      await expect(heading).toBeVisible();
+      release();
+      await delivered;
+      await expect(heading).toBeVisible();
+      await expect(retry).toHaveCount(0);
+      await edit.press('Enter');
+      expect(JSON.parse(await page.getByLabel('Ссылка на ревизию').inputValue()).documentId).toBe(ids[title]);
+    } finally { release(); await cleanup(children); }
+  });
+}
+
+test('Preview distinguishes an expired session from unverified document bytes', async ({page}) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children);
+    const { ids } = await navigationSite(page,server);
+    await openSitePreview(page);
+    const preview = page.getByRole('region',{name:'Preview сайта'});
+    const edit = preview.getByRole('button',{name:'Редактировать эту страницу'});
+    let attempts = 0;
+    await page.route('**'+navigationRead,async route=>{
+      if (route.request().postDataJSON().documentId !== ids[pageB]) return route.fallback();
+      if (++attempts === 1) return route.fulfill({status:401,json:{scope:WEB_PAGE_WORKSPACE_HTTP_SCOPE,error:'C_SESSION'}});
+      const response = await route.fetch();
+      const envelope = await response.json();
+      envelope.result.document.sha256 = '0'.repeat(64);
+      await route.fulfill({response,json:envelope});
+    });
+    await preview.getByRole('link',{name:pageB,exact:true}).first().click();
+    await expect(preview.getByRole('alert')).toContainText('Сессия истекла');
+    await expect(edit).toBeDisabled();
+    await page.getByText('Повторная авторизация',{exact:true}).click();
+    await reauthorize(page,server);
+    await expect(preview.getByRole('alert')).toContainText('Не удалось подтвердить содержимое');
+    await expect(edit).toBeDisabled();
+    await expect(preview.getByRole('button',{name:'Повторить загрузку страницы'})).toHaveCount(0);
+    expect(attempts).toBe(2);
   } finally { await cleanup(children); }
 });
 
@@ -4053,5 +4697,77 @@ for(const via of ['Escape','Отмена']) {
       expect(writes).toBe(1);
       writeFileSync(info.outputPath('cancel-focus.json'),JSON.stringify({via,focus,writes},null,2));
     } finally {await pilot.close();}
+  });
+}
+
+for (const authFirst of [false, true]) {
+  test('Safe Apply recovers its expired operation via ' + (authFirst ? '401 then 410' : '410 then 401'), async ({ page }, info) => {
+    test.setTimeout(125_000);
+    const pilot = await expiredPilot([...adoptionFlags, '--safe-apply']);
+    try {
+      await enter(page, pilot.instance);
+      const title = 'Заголовок до предложения', applied = 'Применённый текст · 😀', draft = 'Неприменённый текст · 🧭';
+      await createAdopted(page, title);
+      await openAdopted(page, title).click();
+      const studio = visibleStudio(page);
+      await edit(page, title, applied);
+      const chat = await requestProposal(page);
+      await chat.getByRole('button', { name: 'Принять предложение' }).click();
+      const lost = await loseCommittedReceipt(page, HEADING_APPLY, chat.getByRole('button', { name: 'Применить и сохранить' }));
+      await studio.getByRole('complementary', { name: 'Inspector WebPage' }).getByLabel(/^Основной текст/).fill(draft);
+      const elapsed = await lost.waitForDeadline();
+      const recoveryPath = pilotPath + '/recovery/' + HEADING_APPLY;
+      const verify = studio.getByRole('button', { name: 'Сверить исходную операцию' });
+      const recoveryRequests: Array<string | null> = [];
+      page.on('request', request => {
+        if (request.url().endsWith(recoveryPath)) recoveryRequests.push(request.postData());
+      });
+      if (!authFirst) await lost.check(410);
+      await pilot.expire();
+      if (authFirst) {
+        await lost.check(401);
+      } else {
+        const denied = page.waitForResponse(response => response.url().endsWith(recoveryPath));
+        await verify.click();
+        expect((await denied).status()).toBe(401);
+      }
+      await studio.getByText('Повторная авторизация', { exact: true }).click();
+      await reauthorize(page, pilot.instance);
+      await expect(studio.getByText('Сессия обновлена для владельца этой ревизии.')).toBeVisible();
+      if (authFirst) await lost.check(410);
+      await expect(studio.getByTestId('storage-status')).toContainText('Срок проверки receipt истёк');
+      await expect(studio.getByRole('button', { name: 'Сохранить', exact: true })).toBeDisabled();
+      await expect(studio.getByRole('button', { name: 'AI Chat', exact: true })).toBeDisabled();
+      await expect(studio.getByRole('button', { name: 'Повторить сохранение предложения' })).toHaveCount(0);
+      await expect(studio.getByLabel(/^Основной текст/)).toHaveValue(draft);
+
+      const verified = page.waitForResponse(response => response.url().endsWith(recoveryPath));
+      await verify.press('Enter');
+      const proof = await verified;
+      expect(proof.status()).toBe(200);
+      const { result } = await proof.json();
+      expect(result).toMatchObject({
+        kind: 'operation-recovered',
+        operationStatus: 'COMMITTED',
+        receipt: { revision: { id: lost.revision }, document: { documentId: lost.documentId } },
+      });
+      await expect(studio.getByRole('status').filter({ hasText: 'Исходная операция подтверждена' })).toBeFocused();
+      await studio.getByRole('button', { name: 'К моим документам', exact: true }).click();
+      const recovery = libraryMain(page).getByRole('region', { name: 'Правки после истечения receipt' });
+      await recovery.locator('summary').click();
+      const [entry] = JSON.parse(await recovery.getByLabel('Правки для ручного копирования').inputValue());
+      expect(entry.applied.hero.body.text).toBe(applied);
+      expect(entry.draft.hero.body).toBe(draft);
+      await openAdopted(page, title + ' · программа').click();
+      await expect(studio.getByTestId('pilot-revision')).toHaveText(result.receipt.document.revisionId);
+      await expect(studio.getByTestId('pilot-digest')).toHaveText(result.receipt.document.sha256);
+      expect(lost.commands).toHaveLength(1);
+      expect(lost.checks).toEqual(authFirst ? [lost.commands[0], lost.commands[0]] : [lost.commands[0]]);
+      expect(recoveryRequests).toEqual(authFirst ? [lost.commands[0]] : [lost.commands[0], lost.commands[0]]);
+      writeFileSync(info.outputPath('ai-recovery.json'), JSON.stringify({
+        authFirst, elapsed, writes: lost.commands.length, statuses: lost.checks.length,
+        readOnlyProofs: recoveryRequests.length, document: lost.documentId, revision: lost.revision, applied, draft,
+      }, null, 2));
+    } finally { await pilot.close(); }
   });
 }

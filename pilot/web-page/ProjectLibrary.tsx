@@ -16,7 +16,7 @@ const pagesWord = (count: number) => {
   return count + ' ' + (plural === 'one' ? 'страница' : plural === 'few' ? 'страницы' : 'страниц');
 };
 
-export function ProjectLibrary({ source, groups, preferences, onPreferences, blocked, createBlocked, currentId, currentTitle,
+export function ProjectLibrary({ source, groups, preferences, onPreferences, blocked, createBlocked, currentId, currentTitle, projectName,
   hasLocalWork, onOpen, onResume, onCloseProject, onCreate, onRefresh, actions, children }: {
   source: ProjectLibrarySource;
   groups: ReadonlyMap<string, readonly WebPageDocumentSummary[]>;
@@ -26,6 +26,7 @@ export function ProjectLibrary({ source, groups, preferences, onPreferences, blo
   createBlocked: boolean;
   currentId?: string;
   currentTitle?: string;
+  projectName?: string;
   hasLocalWork: boolean;
   onOpen: (page: WebPageDocumentSummary) => void;
   onResume: () => void;
@@ -40,13 +41,13 @@ export function ProjectLibrary({ source, groups, preferences, onPreferences, blo
   const [nameError, setNameError] = useState(false);
   const title = useRef<HTMLHeadingElement>(null);
   const search = useRef<HTMLInputElement>(null);
-  const projectName = useRef<HTMLInputElement>(null);
+  const projectNameInput = useRef<HTMLInputElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const label = useId();
   useEffect(() => { title.current?.focus(); }, []);
   useEffect(() => {
     if (!creating) return;
-    const frame = requestAnimationFrame(() => projectName.current?.focus());
+    const frame = requestAnimationFrame(() => projectNameInput.current?.focus());
     return () => cancelAnimationFrame(frame);
   }, [creating]);
   const query = preferences.query.trim().toLocaleLowerCase('ru');
@@ -78,7 +79,8 @@ export function ProjectLibrary({ source, groups, preferences, onPreferences, blo
       <main className="live-library-main" aria-labelledby={label}>
         <h1 id={label} ref={title} tabIndex={-1}>Мои проекты</h1>
         {currentId && <section className="live-library-return" aria-label="Открытая Studio">
-          <div><strong>{currentTitle}</strong><p>{hasLocalWork ? 'Открытый проект: правки и незавершённые действия остаются в этой вкладке.' : 'Проект открыт в Studio.'}</p></div>
+          <div>{projectName && <strong>Проект: {projectName}</strong>}{currentTitle && <p>Страница: {currentTitle}</p>}
+            <p>{hasLocalWork ? 'Открытый проект: правки и незавершённые действия остаются в этой вкладке.' : 'Проект открыт в Studio.'}</p></div>
           <div className="zs-row">
             <button type="button" className="z-button" onClick={onResume}>Продолжить в Studio</button>
             <button type="button" className="z-button" disabled={blocked} onClick={onCloseProject}>Закрыть проект в Studio</button>
@@ -120,7 +122,7 @@ export function ProjectLibrary({ source, groups, preferences, onPreferences, blo
     <Modal title="Создать проект" open={creating} onClose={()=>setCreating(false)} dismissLabel="Отмена" returnFocusRef={trigger}>
       <form className="z-modal-body live-library-form" onSubmit={newProject}>
         <label htmlFor={label+'-project-name'}>Название первой страницы</label>
-        <input ref={projectName} id={label+'-project-name'} value={name} required maxLength={100} aria-invalid={nameError || undefined}
+        <input ref={projectNameInput} id={label+'-project-name'} value={name} required maxLength={100} aria-invalid={nameError || undefined}
           aria-describedby={nameError ? label+'-name-error' : undefined}
           onChange={event=>{setName(event.target.value);setNameError(false);}} />
         {nameError && <p id={label+'-name-error'} role="alert">Введите заголовок обычным текстом длиной до 100 символов.</p>}
