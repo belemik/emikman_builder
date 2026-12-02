@@ -43,7 +43,9 @@ try {
   parentPort?.postMessage({kind:'c-rejected'});
  }else if(snap){const refs:TestResourceReference[]=[];const project=j.operation==='create-project'||j.operation==='list-projects'||j.operation===CREATE_WEB_PAGE_PROJECT||j.operation===LIST_WEB_PAGE_DOCUMENTS?null:snap.data.projectId;if(project!==null){if(typeof project!=='string')throw Error('C_SCOPE');refs.push({kind:'project',id:project,projectId:null});}
   if(j.operation==='read-revision'||j.operation==='restore-project'||j.operation===READ_WEB_PAGE||j.operation===SITE_READ){const source=j.operation==='restore-project'?snap.data.sourceRevision:snap.data.revision;if(!cRecord(source)||typeof source.id!=='string')throw Error('C_SCOPE');refs.push({kind:'revision',id:source.id,projectId:project});}
-  const result=j.mode==='reconcile'?repo.reconcile(captured.principal,handle):repo.execute(captured.principal,handle);  const wire=result.kind==='web-page'
+  const result=j.mode==='recover'?repo.recoverOperation(captured.principal,handle)
+   :j.mode==='reconcile'?repo.reconcile(captured.principal,handle):repo.execute(captured.principal,handle);
+  const wire=result.kind==='web-page'
    ? {...result,document:{...result.document,payload:Buffer.from(result.document.payload).toString('base64')}} : result;
   const body=JSON.stringify(wire);if(Buffer.byteLength(body)>P.internalBytes)throw Error('C_INTERNAL_BUDGET');const reply:CReply={kind:'c-reply',body,refs,...(j.diagnostic?{diagnostic:{stage,sqlite}}:{}),...(j.webPageProfile?{webPageEdit:isWebPageSave(j.operation)&&typeof snap.data.documentId==='string'}:{})};parentPort?.postMessage(reply);
  }

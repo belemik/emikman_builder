@@ -74,3 +74,11 @@ Manual screen-reader verification and EN localization remain open.
 Добавьте секцию «Текст» в Layers. Inspector редактирует заголовок и текст выбранной секции. Canvas, Layers и Preview используют стабильный ID. Поддерживаются до 12 секций с перестановкой и удалением. Undo/Redo хранит до 50 локальных действий на страницу. Примените или отмените текущий ввод перед Undo/Redo и Save.
 
 Первый Save страницы с секциями создаёт DocumentRevision формата WebPage 0.2. Прежняя 0.1 остаётся в истории. Другие страницы и Site Shell сохраняют свои форматы. До расширения экспортного контракта Web Export принимает только 0.1. Для пилота нужен свежий синтетический том v5.
+
+### Unified Workspace stabilization gate
+
+A parked Studio retains its initial project and revision, pending operations, page drafts, and the selected Site Preview document and route in the tab. On resume, an interrupted initial read can run again. A current read refusal exposes an explicit retry. A confirmed Create admission refusal preserves the first page title for a manual retry. An uncertain Create must be reconciled before another creation.
+
+Re-acceptance covers repeated A → B → A navigation from a secondary route, exact Preview/Editor document identity, failed and late reads, and zero writes during navigation. Runtime queue hardening has its own review. After its separately authorized integration, sync this branch and repeat the gates on the resulting HEAD.
+
+Deferred UX backlog: distinguish identically named projects in cards and open Studio controls, and show human-readable project and page names alongside recovery IDs.

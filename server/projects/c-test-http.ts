@@ -34,6 +34,8 @@ export interface CRequestDiagnostic {
  readonly errorCode: string | null;
  readonly durationMs: number;
  readonly queueMs: number;
+ readonly queueDeadlineMs: number;
+ readonly workerDispatched: boolean;
  readonly transactionStage: CStorageDiagnostic['stage'] | 'not-dispatched' | 'worker-dispatched';
  readonly sqlite: CStorageDiagnostic['sqlite'];
  readonly cas: 'not-run' | 'committed' | 'conflict' | 'undetermined';
@@ -64,19 +66,52 @@ export async function startCTestHttp(options:CTestOptions={}) {
  let repository:BTestRepository;const policy=inspectTestFoundationPolicy(FOUNDATION_TEST_PROFILE);if(policy.kind!=='test-policy-ready')throw Error('C_POLICY');
  const auth=createTestPrincipalBoundary(policy.policy,{now:Date.now,resolveSession:k=>sessions.resolve(k),resolveResource:(k,id)=>repository?.ownership(k,id)??null});if(auth.kind!=='test-boundary-ready')throw Error('C_AUTH');const boundary=auth.boundary;repository=new BTestRepository(main,ledger,boundary,Date.now,undefined,{webPageProfile:profile});
  const pages=new CTestPages();let active=0,peakActive=0,peakQueued=0,closed=false,dropped=false,origin='';const controllers=new Set<AbortController>(),tasks=new Set<Promise<void>>();
- type Waiter={grant:()=>void};const queue:Waiter[]=[];
- const release=()=>{active--;queue.shift()?.grant();};
- function acquire(signal:AbortSignal,onQueued?:()=>void):Promise<()=>void>{
-  if(signal.aborted||closed)return Promise.reject(new CFailure(503,'C_CANCELLED'));
-  if(active<P.active){active++;peakActive=Math.max(peakActive,active);return Promise.resolve(release);}
-  if(queue.length>=P.queued)return Promise.reject(new CFailure(503,'C_CAPACITY'));
-  return new Promise((resolve,reject)=>{
-   const cleanup=()=>{clearTimeout(timer);signal.removeEventListener('abort',cancel);};
-   const cancel=()=>{cleanup();const i=queue.indexOf(waiter);if(i>=0)queue.splice(i,1);reject(new CFailure(503,'C_QUEUE'));};
-   const waiter={grant:()=>{cleanup();active++;peakActive=Math.max(peakActive,active);resolve(release);}};
-   const timer=setTimeout(cancel,P.queueMs);
-   signal.addEventListener('abort',cancel,{once:true});queue.push(waiter);peakQueued=Math.max(peakQueued,queue.length);
-   try{onQueued?.();}catch{/* Observer errors do not reject admission. */}
+ type Waiter = { grant: () => boolean };
+ const queue: Waiter[] = [];
+ function release() {
+  active--;
+  while (queue.length && !queue[0].grant()) { /* Discard expired waiters before transferring this slot. */ }
+ }
+ function acquire(signal: AbortSignal, onQueued?: () => void): Promise<() => void> {
+  if (signal.aborted || closed) return Promise.reject(new CFailure(503,'C_CANCELLED'));
+  if (active < P.active) {
+   active++; peakActive = Math.max(peakActive,active);
+   return Promise.resolve(release);
+  }
+  if (queue.length >= P.queued) return Promise.reject(new CFailure(503,'C_CAPACITY'));
+  const deadline = performance.now() + P.queueMs;
+  return new Promise((resolve,reject) => {
+   function remove() {
+    const index = queue.indexOf(waiter);
+    if (index < 0) return false;
+    queue.splice(index,1);
+    clearTimeout(timer);
+    signal.removeEventListener('abort',cancel);
+    return true;
+   }
+   function cancel() {
+    if (remove()) reject(new CFailure(503,'C_QUEUE'));
+   }
+   const waiter: Waiter = { grant() {
+    if (closed || signal.aborted || performance.now() >= deadline) {
+     cancel();
+     return false;
+    }
+    if (!remove()) return false;
+    active++; peakActive = Math.max(peakActive,active);
+    resolve(release);
+    return true;
+   }};
+   function expire() {
+    const remaining = deadline - performance.now();
+    if (remaining > 0) timer = setTimeout(expire,Math.ceil(remaining));
+    else cancel();
+   }
+   let timer = setTimeout(expire,P.queueMs);
+   queue.push(waiter);
+   signal.addEventListener('abort',cancel,{once:true});
+   peakQueued = Math.max(peakQueued,queue.length);
+   try { onQueued?.(); } catch { /* Diagnostic observers do not affect admission. */ }
   });
  }
  async function wait(hook:(()=>Promise<void>)|undefined,signal:AbortSignal){if(signal.aborted)cFail(504,'C_TIMEOUT');if(!hook)return;let abort=()=>{};try{await Promise.race([hook(),new Promise<never>((_,reject)=>{abort=()=>reject(new CFailure(504,'C_TIMEOUT'));signal.addEventListener('abort',abort,{once:true});})]);}finally{signal.removeEventListener('abort',abort);}if(signal.aborted)cFail(504,'C_TIMEOUT');}
@@ -112,7 +147,9 @@ export async function startCTestHttp(options:CTestOptions={}) {
    const approvalGate=headingProposal?.approval;
    const applying=Boolean(approvalGate&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/commands/'+HEADING_APPLY);
    const checkingApproval=Boolean(approvalGate&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/status/'+HEADING_APPLY);
-   const bodyLimit=requestingProposal?HEADING_PROPOSAL_MAX_BYTES:applying||checkingApproval?HEADING_APPLY_MAX_BYTES:P.bodyBytes;
+   const recoveringApproval=Boolean(approvalGate&&target===WEB_PAGE_WORKSPACE_HTTP_PATH+'/recovery/'+HEADING_APPLY);
+   const approvalRequest=applying||checkingApproval||recoveringApproval;
+   const bodyLimit=requestingProposal?HEADING_PROPOSAL_MAX_BYTES:approvalRequest?HEADING_APPLY_MAX_BYTES:P.bodyBytes;
    if(browserAccess&&target===sessionRoute+'dev-password'){
     if(req.method==='GET'){
      if(req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')cFail(400,'C_GET_BODY');
@@ -184,22 +221,22 @@ export async function startCTestHttp(options:CTestOptions={}) {
     if(requestingProposal){
      operation=READ_WEB_PAGE;
      decoder=HEADING_PROPOSAL_PROFILE;
-    }else if(applying||checkingApproval){
+    }else if(approvalRequest){
      operation=READ_WEB_PAGE;
-     mode=checkingApproval?'reconcile':'command';
+     mode=recoveringApproval?'recover':checkingApproval?'reconcile':'command';
      browserWrite=Boolean(browserAccess)&&applying;
      decoder=HEADING_APPLY_PROFILE;
     }else{
      const match=web
       ? (workspace
-        ? /^\/c-test\/web-page\/v2\/(commands|status)\/([a-z0-9-]+)$/.exec(target)
+        ? /^\/c-test\/web-page\/v2\/(commands|status|recovery)\/([a-z0-9-]+)$/.exec(target)
         : /^\/c-test\/web-page\/v1\/(commands|status)\/([a-z0-9-]+)$/.exec(target))
       : /^\/c-test\/v1\/(commands|status)\/([a-z-]+)$/.exec(target);
      if(!match)cFail(400,'C_TARGET');
-     mode=match[1]==='status'?'reconcile':'command';
+     mode=match[1]==='recovery'?'recover':match[1]==='status'?'reconcile':'command';
      if(web){
       if(!isCWebOperation(match[2],workspace,site,components))cFail(400,'C_TARGET');
-      operation=match[2];if(mode==='reconcile'&&!isCWebWrite(operation))cFail(400,'C_OPERATION');
+      operation=match[2];if(mode!=='command'&&!isCWebWrite(operation))cFail(400,'C_OPERATION');
       browserWrite=Boolean(browserAccess)&&mode==='command'&&isCWebWrite(operation);
       decoder=webDecoder(operation)??decoder;
      }else{
@@ -244,8 +281,8 @@ export async function startCTestHttp(options:CTestOptions={}) {
     diagnostic:diagnosticOperation?true:undefined,
    },signal);
    let workerBytes=proposal?.kind==='read'?proposal.bytes:bytes;
-   if(approvalGate&&(applying||checkingApproval)){
-    const approval=approvalGate.inspect(bytes,lease.account,checkingApproval);
+   if(approvalGate&&approvalRequest){
+    const approval=approvalGate.inspect(bytes,lease.account,!applying);
     if(!approval)cFail(400,'C_COMMAND');
     if(applying&&approval.expired){
      send(res,422,JSON.stringify({scope,result:{kind:'invalid',code:'APPROVAL_EXPIRED'}}));return;
@@ -276,7 +313,7 @@ export async function startCTestHttp(options:CTestOptions={}) {
    // A grant and current session key remain local; a B result itself is not delivery authority.
    const authority=operation===ADD_WEB_PAGE_DOCUMENT?webRepositoryOperation(operation):operation;
    const delivery=boundary.authorize(captured.principal,authority,reply.refs,'dispatch');if(delivery.kind!=='test-authorized')cFail(401,'C_SESSION');
-   const receipt=web&&result.kind==='committed'&&cRecord(result.receipt)?result.receipt:null;
+   const receipt=web&&(result.kind==='committed'||result.kind==='operation-recovered')&&cRecord(result.receipt)?result.receipt:null;
    const resourceDeliveries: (typeof delivery.delivery)[]=[];
    function bindRevision(revision: unknown, projectId: unknown) {
     if(typeof projectId!=='string'||!cRecord(revision)||revision.projectId!==projectId||typeof revision.id!=='string')cFail(503,'C_INTERNAL');
@@ -352,7 +389,7 @@ export async function startCTestHttp(options:CTestOptions={}) {
    if(diagnosticOperation){
     try{
      options.diagnostics?.record({operation:diagnosticOperation,mode:diagnosticMode,httpStatus,errorCode,
-      durationMs:Math.round(performance.now()-started),queueMs,transactionStage,sqlite,cas,reconciliation});
+      durationMs:Math.round(performance.now()-started),queueMs,queueDeadlineMs:P.queueMs,workerDispatched:transactionStage!=='not-dispatched',transactionStage,sqlite,cas,reconciliation});
     }catch{/* Diagnostics are separate from transport and storage outcomes. */}
    }
   }

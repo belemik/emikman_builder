@@ -16,13 +16,14 @@ const pagesWord = (count: number) => {
   return count + ' ' + (plural === 'one' ? 'страница' : plural === 'few' ? 'страницы' : 'страниц');
 };
 
-export function ProjectLibrary({ source, groups, preferences, onPreferences, blocked, currentId, currentTitle, projectName,
+export function ProjectLibrary({ source, groups, preferences, onPreferences, blocked, createBlocked, currentId, currentTitle, projectName,
   hasLocalWork, onOpen, onResume, onCloseProject, onCreate, onRefresh, actions, children }: {
   source: ProjectLibrarySource;
   groups: ReadonlyMap<string, readonly WebPageDocumentSummary[]>;
   preferences: LibraryPreferences;
   onPreferences: (value: LibraryPreferences) => void;
   blocked: boolean;
+  createBlocked: boolean;
   currentId?: string;
   currentTitle?: string;
   projectName?: string;
@@ -55,7 +56,7 @@ export function ProjectLibrary({ source, groups, preferences, onPreferences, blo
     pages.some(page => page.title.toLocaleLowerCase('ru').includes(query))) : [];
   function newProject(event: FormEvent) {
     event.preventDefault();
-    if (blocked) return;
+    if (createBlocked) return;
     if (!onCreate(name.trim())) { setNameError(true); return; }
     setCreating(false); setName('');
   }
@@ -72,7 +73,7 @@ export function ProjectLibrary({ source, groups, preferences, onPreferences, blo
       <header className="live-library-bar">
         <div><BrandMark /><strong>Workspace</strong><span>/ Мои проекты</span></div>
         <ThemeSelect />
-        <button ref={trigger} className="z-button z-primary" type="button" disabled={blocked}
+        <button ref={trigger} className="z-button z-primary" type="button" disabled={createBlocked}
           onClick={() => { setCreating(true); setNameError(false); }}><Glyph name="plus" />Создать проект</button>
       </header>
       <main className="live-library-main" aria-labelledby={label}>
@@ -125,7 +126,7 @@ export function ProjectLibrary({ source, groups, preferences, onPreferences, blo
           aria-describedby={nameError ? label+'-name-error' : undefined}
           onChange={event=>{setName(event.target.value);setNameError(false);}} />
         {nameError && <p id={label+'-name-error'} role="alert">Введите заголовок обычным текстом длиной до 100 символов.</p>}
-        <button type="submit" className="z-button z-primary" disabled={blocked}>Создать</button>
+        <button type="submit" className="z-button z-primary" disabled={createBlocked}>Создать</button>
       </form>
     </Modal>
   </div>;

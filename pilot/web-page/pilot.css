@@ -52,6 +52,7 @@ body { margin: 0; }
 .zs-platform .live-access button { margin-top:4px; min-height:44px; }
 .zs-platform .live-access [aria-invalid=true] { border-color:var(--zs-error); }
 .zs-platform .zs-live-workspace [role=alert] { color:var(--zs-error); margin:4px 0; line-height:1.5; }
+.zs-platform .live-access [role=alert]:empty { position:absolute; margin:0; }
 .zs-platform .live-documents { margin-top:28px; }
 .zs-platform .live-documents header h2 { font-size:20px; margin:0; }
 .zs-platform .live-documents [aria-live]>section { margin-top:20px; }
