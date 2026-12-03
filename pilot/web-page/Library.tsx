@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { BrandMark, Glyph } from '../../src/studio/Controls';
 import { ThemeSelect } from '../../src/studio/Theme';
 import { ComponentBoard } from '../../src/studio/ComponentBoard';
@@ -63,14 +63,22 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  const dirty=(id:string)=>activity[id]?.dirty??false;
  const focusHeading=useRef<HTMLHeadingElement>(null), menuTrigger=useRef<HTMLButtonElement|null>(null);
  const drawerTrigger = useRef<HTMLButtonElement>(null);
- useEffect(() => {
-   if (narrow || !drawer) return;
-   D(false);
-   requestAnimationFrame(() => {
-     if (document.activeElement === document.body || document.activeElement === drawerTrigger.current) {
+ const triggerHadFocus = useRef(false);
+ const attachDrawerTrigger = useCallback((element: HTMLButtonElement | null) => {
+   const previous = drawerTrigger.current;
+   if (!element && previous) triggerHadFocus.current = previous.ownerDocument.activeElement === previous;
+   drawerTrigger.current = element;
+ }, []);
+ useLayoutEffect(() => {
+   if (narrow) return;
+   if (triggerHadFocus.current) {
+     triggerHadFocus.current = false;
+     const focused = document.activeElement;
+     if (focused === document.body || focused === document.documentElement) {
        focusHeading.current?.focus({ preventScroll: true });
      }
-   });
+   }
+   if (drawer) D(false);
  }, [narrow, drawer]);
  const coverKeysSeen=useRef(new Set<string>()), coverAbort=useRef<AbortController>(null);
  const opener=useRef<{projectId:string; buttonId:string}>(null);
@@ -216,7 +224,7 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  </ShellSidebar>}
  <main className="lib-main">
  <ShellHeader identity={<>
-   {narrow && <button ref={drawerTrigger} type="button" className="z-button zs-shell-icon" data-menu-trigger
+   {narrow && <button ref={attachDrawerTrigger} type="button" className="z-button zs-shell-icon" data-menu-trigger
      aria-label="Открыть навигацию" aria-haspopup="dialog" aria-expanded={drawer} onClick={() => D(true)}><Glyph name="panel" /></button>}
    <ShellLocation section={section} />
  </>} theme={<ThemeSelect />} actions={
@@ -262,7 +270,7 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  {locatorError&&<p role="alert">{locatorError}</p>}<button className="z-button" disabled={busy||!locatorText.trim()}>Открыть ревизию</button>
  </form></details>}
  <div role="status">{notice}</div></div></main>
- <Modal open={narrow && drawer} title="Навигация" onClose={()=>D(false)} returnFocusRef={drawerTrigger}><ShellNavbar label="Рабочее пространство">{navItems}</ShellNavbar></Modal>
+ <Modal open={narrow && drawer} title="Навигация" onClose={()=>D(false)} returnFocusRef={drawerTrigger} returnFocusFallbackRef={focusHeading}><ShellNavbar label="Рабочее пространство">{navItems}</ShellNavbar></Modal>
  <Modal open={dialog.startsWith('rename:')} title="Название в библиотеке" onClose={()=>M('')}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(!name.trim())return;P(p=>({...p,names:{...p.names,[dialog.slice(7)]:name.trim()}}));M('');requestAnimationFrame(()=>menuTrigger.current?.focus())}}><label>Название проекта<input maxLength={100} required value={name} onChange={e=>N(e.target.value)}/></label><p>Отображается в этой вкладке. Заголовки страниц сохраняются отдельно.</p><button className="z-button z-primary" disabled={!name.trim()}>Применить название</button></form></Modal>
  <Modal open={(dialog==='create'||restoreCreate)&&!requiresReauth} title="Создать проект" dismissLabel="Отмена"
    onClose={cancelCreate} initialFocusRef={createInput} returnFocusRef={createReturnFocus}>

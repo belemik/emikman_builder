@@ -20,9 +20,9 @@ export function containDialogTab(event: KeyboardEvent<HTMLDialogElement>) {
 type ModalProps = {
   title: string; open: boolean; onClose: () => void; children: ReactNode;
   dismissLabel?: string; initialFocusRef?: RefObject<HTMLElement | null>;
-  returnFocusRef?: RefObject<HTMLElement | null>; returnFocusSelector?: string;
+  returnFocusRef?: RefObject<HTMLElement | null>; returnFocusFallbackRef?: RefObject<HTMLElement | null>; returnFocusSelector?: string;
 };
-export function Modal({ title, open, onClose, children, dismissLabel, initialFocusRef, returnFocusRef, returnFocusSelector = '[data-profile-trigger], [data-menu-trigger]' }: ModalProps) {
+export function Modal({ title, open, onClose, children, dismissLabel, initialFocusRef, returnFocusRef, returnFocusFallbackRef, returnFocusSelector = '[data-profile-trigger], [data-menu-trigger]' }: ModalProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
   useEffect(() => {
@@ -36,11 +36,18 @@ export function Modal({ title, open, onClose, children, dismissLabel, initialFoc
     initialFocusRef?.current?.focus();
     return () => {
       dialog.close(); document.body.style.overflow = overflow;
-      if (returnFocusRef?.current?.isConnected) returnFocusRef.current.focus({ preventScroll: true });
-      else if (previous?.isConnected) previous.focus({ preventScroll: true });
+      if (returnFocusRef?.current?.isConnected) {
+        returnFocusRef.current.focus({ preventScroll: true });
+      } else if (returnFocusFallbackRef) {
+        // A responsive opener can disappear while focus is still inside the native dialog.
+        const focused = document.activeElement;
+        const hasVisibleFocus = focused && focused !== document.body && focused !== document.documentElement
+          && !dialog.contains(focused) && focused.getClientRects().length > 0 && getComputedStyle(focused).visibility === 'visible';
+        if (!hasVisibleFocus) returnFocusFallbackRef.current?.focus({ preventScroll: true });
+      } else if (previous?.isConnected) previous.focus({ preventScroll: true });
       else (document.querySelector<HTMLElement>(returnFocusSelector) ?? document.querySelector<HTMLElement>('[data-menu-trigger]'))?.focus({ preventScroll: true });
     };
-  }, [open, initialFocusRef, returnFocusRef, returnFocusSelector]);
+  }, [open, initialFocusRef, returnFocusRef, returnFocusFallbackRef, returnFocusSelector]);
   return <dialog className="z-modal" ref={ref} aria-labelledby={id} onKeyDown={containDialogTab} onCancel={event => { event.preventDefault(); onClose(); }}>
     <div className="z-modal-head"><h2 id={id}>{title}</h2>{dismissLabel
       ? <button type="button" className="z-button" onClick={onClose}>{dismissLabel}</button>
