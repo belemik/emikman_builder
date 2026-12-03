@@ -4209,6 +4209,195 @@ test('Studio restores the pinned Preview route and document after repeated proje
   } finally { await cleanup(children); }
 });
 
+test('Navigation focus ownership keeps the newly focused Studio launcher through the next two frames', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children, [...adoptionFlags, '--safe-apply', '--ai-budget-fake']);
+    await enter(page, server);
+    await createAdopted(page, 'Атлас');
+    await createAdopted(page, 'Музей');
+    await openAdopted(page, 'Атлас').click();
+    const view = visibleStudio(page);
+    const added = page.waitForResponse(response => response.url().endsWith('/commands/add-web-page-document-v1'));
+    await view.getByRole('button', { name: 'Добавить страницу' }).click();
+    const target = (await (await added).json()).result.receipt.document;
+    await edit(page, pageB, 'Применённый черновик Атласа');
+    await view.getByLabel(/^Основной текст/).fill('Неприменённый черновик Атласа');
+    await view.getByRole('button', { name: 'Структура сайта' }).click();
+    await view.getByRole('listitem').filter({ has: page.locator('input[value="Вторая страница события"]') }).getByLabel('Slug').fill('routes');
+    await view.getByRole('button', { name: 'Сохранить структуру' }).click();
+    await expect(view.getByTestId('storage-status')).toHaveText('Структура сохранена');
+    await view.getByRole('button', { name: 'Preview сайта', exact: true }).click();
+    const preview = view.getByRole('region', { name: 'Preview сайта' });
+    await preview.getByRole('link', { name: pageB, exact: true }).first().click();
+    await expect(preview.locator('article').getByRole('heading', { name: pageB, exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/#\/routes$/);
+    const atlasId = await view.getAttribute('data-library-session');
+    const back = view.getByRole('button', { name: 'К Workspace' });
+    await back.press('Enter');
+    const museumButton = openAdopted(page, 'Музей');
+    await expect(museumButton).toBeEnabled();
+    await museumButton.press('Enter');
+    await expect(view.getByRole('heading', { name: 'Музей', level: 1 })).toBeVisible();
+    const museumId = await view.getAttribute('data-library-session');
+
+    const writes: string[] = [];
+    const proposals: string[] = [];
+    const failures: { command: string; status: number }[] = [];
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (/\/commands\/(apply|create|add|save)-/.test(path)) writes.push(path);
+      if (path.endsWith(HEADING_PROPOSAL_ROUTE)) proposals.push(path);
+    });
+    page.on('response', response => {
+      const command = new URL(response.url()).pathname;
+      if (response.status() === 503 && command.includes('/commands/')) failures.push({ command, status: 503 });
+    });
+    await page.evaluate(id => {
+      const library = document.querySelector<HTMLElement>('.lib-frame')!;
+      const trace = { events: [] as { type: string; label: string | null; key?: string }[], selectedBeforeFrame: false, afterTwoFrames: '' };
+      Object.assign(window, { navigationFocusTrace: trace });
+      for (const type of ['focusin', 'keydown', 'click']) document.addEventListener(type, event => {
+        if (!(event.target instanceof HTMLElement)) return;
+        const control = event.target.closest('button, input, [tabindex]');
+        trace.events.push({ type, label: control?.getAttribute('aria-label') ?? control?.textContent?.trim() ?? null,
+          ...(event instanceof KeyboardEvent ? { key: event.key } : {}) });
+      }, true);
+      const observer = new MutationObserver(() => {
+        if (library.hidden) return;
+        observer.disconnect();
+        const choice = document.getElementById('resume-' + id);
+        choice?.focus();
+        trace.selectedBeforeFrame = document.activeElement === choice;
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          trace.afterTwoFrames = document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.tagName ?? '';
+        }));
+      });
+      observer.observe(library, { attributes: true, attributeFilter: ['hidden'] });
+    }, atlasId!);
+    await back.press('Enter');
+    const readTrace = () => page.evaluate(() => Reflect.get(window, 'navigationFocusTrace'));
+    await expect.poll(async () => (await readTrace()).afterTwoFrames).not.toBe('');
+    const initial = await readTrace();
+    expect(initial.selectedBeforeFrame).toBe(true);
+    await page.keyboard.press('Enter');
+    await expect(view).toBeVisible();
+    const entered = await view.getAttribute('data-library-session');
+    await info.attach('navigation-focus-trace', { body: JSON.stringify({ ...(await readTrace()), atlasId, museumId,
+      entered, route: new URL(page.url()).hash, writes, proposals, failures }, null, 2), contentType: 'application/json' });
+    expect(initial.afterTwoFrames).toBe('Продолжить проект Атлас');
+    expect(entered).toBe(atlasId);
+    await expect(preview.locator('article').getByRole('heading', { name: pageB, exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/#\/routes$/);
+    await preview.getByRole('button', { name: 'Редактировать эту страницу' }).press('Enter');
+    const locator = JSON.parse(await view.getByLabel('Ссылка на ревизию').inputValue());
+    expect(locator.documentId).toBe(target.documentId);
+    expect(locator.revision.projectId).toBe(atlasId);
+    await expect(view.getByTestId('pilot-revision')).toHaveText(target.revisionId);
+    await expect(view.getByTestId('pilot-digest')).toHaveText(target.sha256);
+    await expect(view.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Применённый черновик Атласа');
+    await expect(view.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый черновик Атласа');
+    expect(writes).toEqual([]);
+    expect(proposals).toEqual([]);
+    await budgetCounters(server.info.state, writes.length, info, 0);
+    await info.attach('navigation-focus-result', { body: JSON.stringify({ projectId: entered, documentId: locator.documentId,
+      revisionId: target.revisionId, sha256: target.sha256, previewRoute: '#/routes', writes: writes.length,
+      proposals: proposals.length, failures }, null, 2), contentType: 'application/json' });
+  } finally { await cleanup(children); }
+});
+
+test('Navigation focus ownership cancels obsolete returns and uses a visible fallback after closing Studio', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children, adoptionFlags);
+    await enter(page, server);
+    await createAdopted(page, 'Индекс');
+    await createAdopted(page, 'Галерея');
+    const lib = libraryMain(page);
+    const view = visibleStudio(page);
+    const back = view.getByRole('button', { name: 'К Workspace' });
+    const openIndex = openAdopted(page, 'Индекс');
+    const resumeIndex = lib.getByRole('button', { name: 'Продолжить проект Индекс', exact: true });
+    const openGallery = openAdopted(page, 'Галерея');
+    const resumeGallery = lib.getByRole('button', { name: 'Продолжить проект Галерея', exact: true });
+    const heading = (name: string) => view.getByRole('heading', { name, level: 1 });
+    const writes: string[] = [];
+    const readFailures: Promise<{ command: string; error: string | null }>[] = [];
+    page.on('response', response => {
+      const command = new URL(response.url()).pathname;
+      if (response.status() === 503 && /\/commands\/(read|list)-/.test(command)) {
+        readFailures.push(response.json().then(body => ({ command, error: body.error ?? null })).catch(() => ({ command, error: null })));
+      }
+    });
+    page.on('request', request => {
+      if (/\/commands\/(apply|create|add|save)-/.test(new URL(request.url()).pathname)) writes.push(request.url());
+    });
+    await lib.getByRole('navigation', { name: 'Рабочее пространство' }).getByRole('button', { name: 'Все проекты', exact: true }).press('Enter');
+    await openIndex.click();
+    await expect(heading('Индекс')).toBeVisible();
+    await back.press('Enter');
+    await expect(openIndex).toBeFocused();
+    const indexLauncherId = await resumeIndex.getAttribute('id');
+    await openGallery.click();
+    await expect(heading('Галерея')).toBeVisible();
+
+    async function chooseWhenLibraryAppears(choice: 'resume' | 'search' | 'settings') {
+      await page.evaluate(({ choice, id }) => {
+        const library = document.querySelector<HTMLElement>('.lib-frame')!;
+        const observer = new MutationObserver(() => {
+          if (library.hidden) return;
+          observer.disconnect();
+          if (choice === 'search') library.querySelector<HTMLInputElement>('input[type=search]')?.focus();
+          if (choice === 'resume') document.getElementById(id!)?.click();
+          if (choice === 'settings') {
+            const item = [...library.querySelectorAll<HTMLButtonElement>('nav button')]
+              .find(button => button.textContent?.trim() === 'Настройки');
+            item?.focus();
+            item?.click();
+          }
+        });
+        observer.observe(library, { attributes: true, attributeFilter: ['hidden'] });
+      }, { choice, id: indexLauncherId });
+    }
+
+    // Run two genuine invocations before React commits the workspace transition.
+    await chooseWhenLibraryAppears('resume');
+    await back.evaluate(button => { (button as HTMLButtonElement).click(); (button as HTMLButtonElement).click(); });
+    await expect(heading('Индекс')).toBeFocused();
+    await back.press('Enter');
+    await expect(resumeIndex).toBeFocused();
+    const search = lib.getByRole('searchbox', { name: 'Поиск проектов' });
+    await search.fill('Галерея');
+    await expect(openIndex).toHaveCount(0);
+    await resumeIndex.press('Enter');
+    await expect(heading('Индекс')).toBeVisible();
+    await view.getByRole('button', { name: 'Закрыть Studio проекта' }).press('Enter');
+    await expect(resumeIndex).toHaveCount(0);
+    await expect(openIndex).toHaveCount(0);
+    await expect(lib.getByRole('heading', { name: 'Все проекты', level: 1 })).toBeFocused();
+    await expect(search).toHaveValue('Галерея');
+
+    await expect(resumeGallery).toBeEnabled();
+    await resumeGallery.press('Enter');
+    await expect(heading('Галерея')).toBeVisible();
+    await chooseWhenLibraryAppears('search');
+    await back.press('Enter');
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(search).toBeFocused();
+    await expect(search).toHaveValue('Галерея');
+
+    await expect(resumeGallery).toBeEnabled();
+    await resumeGallery.press('Enter');
+    await expect(heading('Галерея')).toBeVisible();
+    await chooseWhenLibraryAppears('settings');
+    await back.press('Enter');
+    await expect(lib.getByRole('heading', { name: 'Настройки', level: 1 })).toBeFocused();
+    await expect(lib.getByRole('searchbox')).toHaveCount(0);
+    expect(writes).toEqual([]);
+    await info.attach('navigation-read-failures', { body: JSON.stringify(await Promise.all(readFailures)), contentType: 'application/json' });
+  } finally { await cleanup(children); }
+});
+
 for (const transition of ['route', 'session', 'project'] as const) {
   test('Preview isolates a late read after changing ' + transition, async ({ page }) => {
     const children: Instance[] = [];
