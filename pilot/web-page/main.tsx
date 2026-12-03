@@ -1,3 +1,4 @@
+import '../../src/studio/component-board.css';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { WebPageEditor, useEventSession, type SharedPageChrome } from '../../src/web-page/WebPageEditor';

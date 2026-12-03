@@ -13,7 +13,6 @@ import { Modal } from '../workspace/Overlays';
 import { Glyph, PanelHeading, Status } from './Controls';
 import { useWorkspaceTheme } from './Theme';
 import { useBoardCatalogSample, type BoardCatalogSample } from './board-catalog-sample';
-import './component-board.css';
 
 const sections = ['Основы', 'Компоненты', 'Иконки', 'AI Chat', 'Уведомления', 'Визуализация данных', 'Движение', 'Design QA'] as const;
 type Section = typeof sections[number];
