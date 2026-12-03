@@ -4789,7 +4789,7 @@ async function budgetCounters(state: string, documentWrites: number, info: TestI
     };
     await info.attach('ai-budget-counters', { body: JSON.stringify(metrics), contentType: 'application/json' });
     expect(metrics).toEqual({ providerCalls: successful, reservations: successful, debits: successful,
-      remaining: 10 - successful * 3, states: Array(successful).fill('SETTLED').join(','), documentWrites });
+      remaining: 10 - successful * 3, states: successful ? Array(successful).fill('SETTLED').join(',') : null, documentWrites });
   } finally { evidenceDb.close(); usage.close(); }
 }
 
@@ -4845,21 +4845,27 @@ test('AI Budget recovers a lost browser reply after restart, scoped to the origi
     expect(wireInput?.profile).toBe(HEADING_BUDGET_PROFILE);
     const operationId = wireInput?.operationId;
     const projectId = realResponse!.pin.projectRevision.projectId;
-    const lookup = (handle: string, project: string) => apiCommand(pilot, HEADING_BUDGET_STATUS_ROUTE, HEADING_BUDGET_STATUS_PROFILE,
-      handle, { profile: HEADING_BUDGET_STATUS_PROFILE, projectId: project, operationId });
+    const lookup = (handle: string, project: string, confirmUnregistered?: true) =>
+      apiCommand(pilot, HEADING_BUDGET_STATUS_ROUTE, HEADING_BUDGET_STATUS_PROFILE,
+        handle, { profile: HEADING_BUDGET_STATUS_PROFILE, projectId: project, operationId, confirmUnregistered });
 
     const read = await lookup(owner, projectId);
     expect(read.status).toBe(200);
     expect((await read.json()).result).toEqual({ state: 'SETTLED', units: 3 });
     expect((await lookup(otherOwner, projectId)).status).toBe(403);
+    expect((await lookup(otherOwner, projectId, true)).status).toBe(403);
     const revoked = await apiLogin(pilot);
     expect((await fetch(pilot.info.url + pilotPath + '/session/logout', {
       method: 'POST', headers: { Origin: pilot.info.url, Authorization: 'Bearer ' + revoked },
     })).status).toBe(200);
     expect((await lookup(revoked, projectId)).status).toBe(401);
+    expect((await lookup(revoked, projectId, true)).status).toBe(401);
     const unrelatedRead = await lookup(owner, unrelatedReceipt.revision.projectId);
     expect(unrelatedRead.status).toBe(200);
     expect((await unrelatedRead.json()).result).toEqual({ state: 'NONE' });
+    const unrelatedCheck = await lookup(owner, unrelatedReceipt.revision.projectId, true);
+    expect(unrelatedCheck.status).toBe(200);
+    expect((await unrelatedCheck.json()).result).toEqual({ state: 'NONE' });
     expect((await apiCommand(pilot, HEADING_PROPOSAL_ROUTE, HEADING_PROPOSAL_PROFILE, owner, {
       ...wireInput, profile: HEADING_PROPOSAL_PROFILE,
     })).status).toBe(422);
@@ -5261,3 +5267,105 @@ test('AI Budget withholds stale availability after a lost second reply until ver
     await evidence(page, info, 'ai-budget-second-reply-reconciled');
   } finally { await cleanup(children); }
 });
+
+for (const loseProof of [false, true]) {
+  test(`AI Budget explicitly reconciles pre-reserve SQLite contention ${loseProof ? 'after losing the refusal proof and restart' : 'without restart'}`, async ({ page }, info) => {
+    const children: Instance[] = [];
+    const flags = [...safeFlags, '--ai-budget-fake'];
+    try {
+      let pilot = await start(children, flags);
+      await enter(page, pilot);
+      const project = 'Синтетическая проверка отказа до резерва';
+      await libraryCreate(page, project);
+      await openLibraryProject(page, project);
+      const revision = await page.getByTestId('pilot-revision').textContent();
+      const digest = await page.getByTestId('pilot-digest').textContent();
+      const operations: string[] = [];
+      let writes = 0;
+      page.on('request', request => {
+        if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) operations.push(request.postDataJSON().operationId);
+        if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+      });
+      const opener = page.getByRole('button', { name: 'AI Chat', exact: true });
+      const chat = page.getByRole('dialog', { name: 'AI Chat' });
+      const submit = chat.getByRole('button', { name: 'Получить предложение' });
+      const check = chat.getByRole('button', { name: 'Проверить статус' });
+      const prepare = chat.getByRole('button', { name: 'Подготовить новый запрос' });
+      await opener.press('Enter');
+      await expect(chat).toContainText('Резерв доступен.');
+      await chat.getByRole('button', { name: 'Использовать пример' }).press('Enter');
+      const lock = new DatabaseSync(join(dirname(pilot.info.state), 'ai-budget.sqlite'));
+      try {
+        lock.exec('BEGIN IMMEDIATE');
+        const [response] = await Promise.all([
+          page.waitForResponse(item => item.url().endsWith(HEADING_PROPOSAL_ROUTE)),
+          submit.press('Enter'),
+        ]);
+        expect(response.status()).toBe(503);
+        expect((await response.json()).result).toEqual({ kind: 'rejected', code: 'AI_BUDGET_UNAVAILABLE' });
+        await expect(chat.getByRole('status')).toContainText('Исход запроса уточняется');
+        expect(operations).toHaveLength(1);
+        expect(writes).toBe(0);
+        await budgetCounters(pilot.info.state, writes, info, 0);
+      } finally { lock.close(); }
+
+      await page.keyboard.press('Escape');
+      await expect(opener).toBeFocused();
+      await opener.press('Enter');
+      await expect(chat.getByRole('status')).toContainText('Исход запроса уточняется');
+      await expect(prepare).toHaveCount(0);
+      if (loseProof) {
+        let response: unknown;
+        await page.route('**/proposals/hero-heading-status-v1', async route => {
+          const proof = await route.fetch({ maxRetries: 0 });
+          response = await proof.json();
+          await route.abort();
+        }, { times: 1 });
+        await check.press('Enter');
+        await expect(chat.getByRole('status')).toContainText('Статус сейчас недоступен');
+        expect(response).toMatchObject({ result: { state: 'NOT_ADMITTED' } });
+        expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('zarya-pilot-ai-attempt:'))
+          .map(key => sessionStorage.getItem(key)))).toEqual([operations[0]]);
+        await expect(prepare).toHaveCount(0);
+        expect(operations).toHaveLength(1);
+        expect(writes).toBe(0);
+        await budgetCounters(pilot.info.state, writes, info, 0);
+        const old = pilot.info;
+        await pilot.close();
+        pilot = await start(children, [...flags, '--resume', old.state, '--port', new URL(old.url).port]);
+        await enter(page, pilot);
+        await openLibraryProject(page, project);
+        await opener.press('Enter');
+      } else {
+        const [status] = await Promise.all([
+          page.waitForResponse(item => item.url().endsWith(HEADING_BUDGET_STATUS_ROUTE)),
+          check.press('Enter'),
+        ]);
+        const result = await status.json();
+        await info.attach('reconciliation-response', { body: JSON.stringify(result), contentType: 'application/json' });
+        expect(result.result).toEqual({ state: 'NOT_ADMITTED' });
+        expect(result.budget).toEqual({ status: { state: 'NOT_ADMITTED' },
+          quote: { reserveUnits: 6, reserveAvailable: true, heldUnits: 0 } });
+      }
+      await expect(chat.getByRole('status')).toContainText('Запрос не был зарегистрирован');
+      expect(operations).toHaveLength(1);
+      expect(writes).toBe(0);
+      await budgetCounters(pilot.info.state, writes, info, 0);
+      if (!loseProof) await expect(chat.getByLabel('Запрос')).toBeFocused();
+      await prepare.press('Enter');
+      await expect(chat.getByLabel('Запрос')).toBeFocused();
+      await chat.getByRole('button', { name: 'Использовать пример' }).press('Enter');
+      await expect(chat).toContainText('Резерв доступен.');
+      expect(operations).toHaveLength(1);
+      await submit.press('Enter');
+      await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+      await expect(chat).toContainText('Списано: 3 тест. ед.');
+      expect(operations).toHaveLength(2);
+      expect(operations[1]).not.toBe(operations[0]);
+      expect(writes).toBe(0);
+      await expect(page.getByTestId('pilot-revision')).toHaveText(revision!);
+      await expect(page.getByTestId('pilot-digest')).toHaveText(digest!);
+      await budgetCounters(pilot.info.state, writes, info);
+    } finally { await cleanup(children); }
+  });
+}

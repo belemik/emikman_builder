@@ -37,8 +37,10 @@ export function parseHeadingBudgetStatus(bytes: Uint8Array) {
   if (!value || value.profile !== HEADING_BUDGET_STATUS_PROFILE || typeof value.projectId !== 'string'
     || !hasEntityIdShape(value.projectId, 'project')) return null;
   if (Object.keys(value).length === 2) return { projectId: value.projectId };
-  if (Object.keys(value).length === 3 && isHeadingOperationId(value.operationId)) {
-    return { projectId: value.projectId, operationId: value.operationId };
+  if (!isHeadingOperationId(value.operationId)) return null;
+  if (Object.keys(value).length === 3) return { projectId: value.projectId, operationId: value.operationId };
+  if (Object.keys(value).length === 4 && value.confirmUnregistered === true) {
+    return { projectId: value.projectId, operationId: value.operationId, confirmUnregistered: true };
   }
   return null;
 }
@@ -146,9 +148,9 @@ export function createPilotHeadingProposal(budget?: Budget | 'unavailable') {
     }, dispatch);
     if (result.kind !== 'proposal') {
       switch (result.code) {
-        case 'AI_BUDGET_EXHAUSTED': case 'AI_STATUS_REQUIRED': case 'AI_SCOPE_BLOCKED': case 'AI_OPERATION_CONFLICT': case 'AI_BUDGET_UNAVAILABLE': case 'AI_NOT_ADMITTED':
+        case 'AI_BUDGET_EXHAUSTED': case 'AI_STATUS_REQUIRED': case 'AI_SCOPE_BLOCKED': case 'AI_OPERATION_CONFLICT': case 'AI_BUDGET_UNAVAILABLE': case 'AI_NOT_ADMITTED': case 'AI_ADMISSION_REFUSED':
         case 'NO_CHANGE': return { kind: 'rejected', code: result.code };
-        case 'BUSY': return { kind: 'rejected', code: budget ? 'AI_NOT_ADMITTED' : 'UNAVAILABLE' };
+        case 'BUSY': return { kind: 'rejected', code: budget ? 'AI_STATUS_REQUIRED' : 'UNAVAILABLE' };
         default: return { kind: 'rejected', code: 'UNAVAILABLE' };
       }
     }

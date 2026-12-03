@@ -69,25 +69,31 @@ function launch(directory: string, stage: string, input: BudgetCommand) {
       process.send(message);
       await once(process, 'message');
     };
-    if (stage === 'race') await stop('ready');
-    const admission = ledger.reserve(command);
-    if (admission.kind !== 'admitted') {
-      assert.equal(admission.kind,'limit');
-      process.send('limit');
+    const races = stage === 'race' || stage === 'reserve-refusal-race';
+    if (stage === 'refusal-race') {
+      await stop('ready');
+      process.send(ledger.snapshot(command, command.operationId, true).status.state);
     } else {
-      const attempt = admission.attempt;
-      if (stage === 'reserved') await stop('reserved');
-      assert.ok(ledger.claim(attempt));
-      if (stage === 'claimed') await stop('claimed');
-      const pending = fake.send(attempt, ${JSON.stringify(request)}, new AbortController().signal);
-      if (stage === 'accepted') await stop('accepted');
-      const result = await pending;
-      if (stage === 'result') {
-        assert.equal(result.usage.units, 3);
-        await stop('result');
+      if (races) await stop('ready');
+      const admission = ledger.reserve(command);
+      if (admission.kind !== 'admitted') {
+        assert.ok(admission.kind === 'limit' || (stage === 'reserve-refusal-race' && admission.kind === 'refused'));
+        process.send(admission.kind);
+      } else {
+        const attempt = admission.attempt;
+        if (stage === 'reserved') await stop('reserved');
+        assert.ok(ledger.claim(attempt));
+        if (stage === 'claimed') await stop('claimed');
+        const pending = fake.send(attempt, ${JSON.stringify(request)}, new AbortController().signal);
+        if (stage === 'accepted') await stop('accepted');
+        const result = await pending;
+        if (stage === 'result') {
+          assert.equal(result.usage.units, 3);
+          await stop('result');
+        }
+        if (races) await stop('admitted');
+        assert.ok(ledger.settle(attempt, result.usage));
       }
-      if (stage === 'race') await stop('admitted');
-      assert.ok(ledger.settle(attempt, result.usage));
     }
     fake.close(); ledger.close(); process.disconnect();
   `;
@@ -148,6 +154,29 @@ test('two processes race for the last reserve, one dispatch and one rejection', 
   workers[admissions.indexOf('admitted')].child.send('settle');
   assert.deepEqual(await Promise.all(workers.map(worker => worker.exit)), [[0,null],[0,null]]);
   report(t, f.dir, 'parallel after quiet reopen', { providerCalls: 1, reservations: 1, debits: 1, remaining: 7, states: 'SETTLED' });
+});
+
+test('reservation and confirmed refusal contend for the same operation across processes', { timeout: 15_000 }, async t => {
+  const f = fixture(t);
+  f.ledger(true).close(); f.fake(true).close();
+  const cmd = command();
+  const workers = [launch(f.dir, 'reserve-refusal-race', cmd), launch(f.dir, 'refusal-race', cmd)];
+  t.after(() => { for (const { child } of workers) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  assert.deepEqual(await Promise.all(workers.map(worker => worker.next())), ['ready', 'ready']);
+  const results = workers.map(worker => worker.next());
+  workers.forEach(worker => worker.child.send('start'));
+  const [reservation, status] = await Promise.all(results);
+  if (reservation === 'admitted') {
+    assert.equal(status, 'UNKNOWN');
+    workers[0].child.send('settle');
+  } else {
+    assert.equal(reservation, 'refused');
+    assert.equal(status, 'NOT_ADMITTED');
+  }
+  assert.deepEqual(await Promise.all(workers.map(worker => worker.exit)), [[0,null],[0,null]]);
+  report(t, f.dir, 'same ID admission versus refusal', reservation === 'admitted'
+    ? { providerCalls: 1, reservations: 1, debits: 1, remaining: 7, states: 'SETTLED' }
+    : { providerCalls: 0, reservations: 0, debits: 0, remaining: 10, states: 'EMPTY' });
 });
 
 test('reconciliation distinguishes known zero from missing evidence and quarantines an overage', async t => {
@@ -251,4 +280,65 @@ test('budget snapshot quotes policy and only discloses the authorized operation 
     report(t, f.dir, 'status quote and settled usage', { providerCalls: 0, reservations: 2, debits: 1, remaining: 7,
       states: 'RELEASED,SETTLED' });
   } finally { ledger.close(); }
+});
+
+test('only a committed scoped refusal retires an unregistered ID across connections and reopen', t => {
+  const f = fixture(t);
+  const a = f.ledger(true);
+  const b = f.ledger();
+  const cmd = command();
+  const blocker = new DatabaseSync(join(f.dir, 'ai-budget.sqlite'));
+  try {
+    assert.deepEqual(a.snapshot(cmd, cmd.operationId).status, { state: 'NONE' });
+    blocker.exec('BEGIN IMMEDIATE');
+    assert.throws(() => a.snapshot(cmd, cmd.operationId, true), /locked/);
+    assert.deepEqual(b.snapshot(cmd, cmd.operationId).status, { state: 'NONE' });
+    blocker.exec('ROLLBACK');
+
+    assert.deepEqual(a.snapshot(cmd, cmd.operationId, true), {
+      status: { state: 'NOT_ADMITTED' }, quote: { reserveUnits: 6, reserveAvailable: true, heldUnits: 0 },
+    });
+    assert.deepEqual(b.reserve(cmd), { kind: 'refused' });
+    assert.deepEqual(b.reserve({ ...cmd, digest: 'd'.repeat(64) }), { kind: 'refused' });
+    for (const foreign of [{ ...cmd, account: 'owner-b' }, { ...cmd, projectId: 'project-b' }]) {
+      assert.deepEqual(b.snapshot(foreign, cmd.operationId, true).status, { state: 'NONE' });
+      assert.deepEqual(b.reserve(foreign), { kind: 'denied' });
+    }
+    assert.deepEqual(b.snapshot(cmd).status, { state: 'NONE' });
+    const newCommand = command();
+    const attempt = admitted(b, newCommand);
+    assert.deepEqual(a.snapshot(newCommand, newCommand.operationId, true).status, { state: 'UNKNOWN' });
+    assert.deepEqual(a.reserve(newCommand), { kind: 'status' });
+    assert.ok(b.claim(attempt));
+    assert.deepEqual(a.snapshot(newCommand, newCommand.operationId, true).status, { state: 'UNKNOWN' });
+  } finally { blocker.close(); b.close(); a.close(); }
+
+  const reopened = f.ledger();
+  try {
+    assert.deepEqual(reopened.snapshot(cmd, cmd.operationId).status, { state: 'NOT_ADMITTED' });
+    assert.deepEqual(reopened.snapshot(cmd, cmd.operationId, true).status, { state: 'NOT_ADMITTED' });
+    assert.deepEqual(reopened.reserve(cmd), { kind: 'refused' });
+  } finally { reopened.close(); }
+});
+
+test('schema v1 migrates without removing an existing attempt or changing its debit', t => {
+  const f = fixture(t);
+  const old = f.ledger(true);
+  const cmd = command();
+  const saved = admitted(old, cmd);
+  assert.ok(old.claim(saved));
+  assert.ok(old.settle(saved, { ...saved, units: 3 }));
+  old.close();
+  const db = new DatabaseSync(join(f.dir, 'ai-budget.sqlite'));
+  try { db.exec('DROP TABLE refused_operations; PRAGMA user_version=1'); }
+  finally { db.close(); }
+  const upgraded = f.ledger();
+  try {
+    assert.deepEqual(upgraded.snapshot(cmd, cmd.operationId, true), {
+      status: { state: 'SETTLED', units: 3 }, quote: { reserveUnits: 6, reserveAvailable: true, heldUnits: 0 },
+    });
+    const absent = command();
+    assert.deepEqual(upgraded.snapshot(absent, absent.operationId, true).status, { state: 'NOT_ADMITTED' });
+    assert.deepEqual(upgraded.reserve(absent), { kind: 'refused' });
+  } finally { upgraded.close(); }
 });

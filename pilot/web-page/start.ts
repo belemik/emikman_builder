@@ -130,9 +130,9 @@ const harness = await startCTestHttp({ ...volumes, sessions, webPageProfile: { a
   ...(fakeAI ? { headingProposal: { parse: parseHeadingProposal, propose: createPilotHeadingProposal(budgetFake
       ? usageLedger && fakeBudgetProvider ? { ledger: usageLedger, send: fakeBudgetProvider.send } : 'unavailable'
       : undefined),
-    ...(budgetFake ? { budgetStatus(account, projectId, operationId) {
+    ...(budgetFake ? { budgetStatus(account, projectId, operationId, confirmUnregistered) {
       if (!usageLedger) throw Error('AI_BUDGET_UNAVAILABLE');
-      return usageLedger.snapshot({ account, projectId }, operationId);
+      return usageLedger.snapshot({ account, projectId }, operationId, confirmUnregistered);
     } } : {}),
     ...(safeApply ? { approval: createHeadingApproval() } : {}), } } : {}), } });
 console.log(JSON.stringify({ url: harness.url, credentials, state, pid: process.pid }));

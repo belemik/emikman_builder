@@ -12,7 +12,7 @@ export function isHeadingOperationId(value: unknown): value is string {
 }
 
 export type HeadingBudgetStatus =
-  | { readonly state: 'NONE' | 'UNKNOWN' | 'BLOCKED' }
+  | { readonly state: 'NONE' | 'UNKNOWN' | 'BLOCKED' | 'NOT_ADMITTED' }
   | { readonly state: 'SETTLED' | 'RELEASED'; readonly units: number };
 
 export type HeadingBudgetSnapshot = {

@@ -13,7 +13,7 @@ export type FakeUsage = BudgetAttempt & { units: number };
 type Row = {
   attempt_id: string; digest: string; state: AttemptState; reserved: number; charged: number | null;
 };
-type Admission = { kind: 'admitted'; attempt: BudgetAttempt } | { kind: 'limit' | 'status' | 'conflict' | 'blocked' | 'denied' };
+type Admission = { kind: 'admitted'; attempt: BudgetAttempt } | { kind: 'limit' | 'status' | 'conflict' | 'blocked' | 'denied' | 'refused' };
 type Policy = { id: string; cap: number; reserve: number };
 
 // Also used for the independent, local Fake Provider evidence store.
@@ -41,6 +41,13 @@ export function openBudgetDatabase(path: string, fresh: boolean): DatabaseSync {
   } catch (error) { db.close(); throw error; }
 }
 
+const refusalSchema = `
+  CREATE TABLE refused_operations (
+    operation_id TEXT PRIMARY KEY, account TEXT NOT NULL, project TEXT NOT NULL
+  ) STRICT;
+  PRAGMA user_version=2;
+`;
+
 const maxUnits = 1_000_000_000;
 const integerUnits = (value: number) => Number.isSafeInteger(value) && value >= 0 && value <= maxUnits;
 
@@ -53,7 +60,6 @@ export class UsageLedger {
     try {
       if (fresh) this.transaction(() => {
         db.exec(`
-          PRAGMA user_version=1;
           CREATE TABLE policy (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL,
             cap INTEGER NOT NULL CHECK(cap BETWEEN 0 AND 1000000000),
@@ -79,11 +85,17 @@ export class UsageLedger {
             WHERE kind IN ('SETTLED','RELEASED','RELEASED_UNSENT');
         `);
         db.prepare('INSERT INTO policy(singleton,id,cap,reserve) VALUES(1,?,?,?)').run(policy.id, policy.cap, policy.reserve);
+        db.exec(refusalSchema);
       });
+      const schemaVersion = () => db.prepare('PRAGMA user_version').get()?.user_version;
+      const version = schemaVersion();
       const stored = db.prepare('SELECT id,cap,reserve FROM policy WHERE singleton=1').get();
-      if (db.prepare('PRAGMA user_version').get()?.user_version !== 1 || stored?.id !== policy.id
+      if ((version !== 1 && version !== 2) || stored?.id !== policy.id
         || stored?.cap !== policy.cap || stored?.reserve !== policy.reserve
         || db.prepare('PRAGMA foreign_key_check').all().length) throw Error('AI_BUDGET_BINDING');
+      if (version === 1) this.transaction(() => {
+        if (schemaVersion() === 1) db.exec(refusalSchema);
+      });
     } catch (error) { db.close(); throw error; }
   }
 
@@ -123,6 +135,8 @@ export class UsageLedger {
         if (previous.account !== command.account || previous.project !== command.projectId) return { kind: 'denied' };
         return { kind: previous.digest === command.digest ? 'status' : 'conflict' };
       }
+      const refused = this.db.prepare('SELECT account,project FROM refused_operations WHERE operation_id=?').get(command.operationId);
+      if (refused) return { kind: refused.account === command.account && refused.project === command.projectId ? 'refused' : 'denied' };
       if (this.scopePending(command) || this.blocked()) return { kind: 'blocked' };
       if (this.remaining() < this.policy.reserve) return { kind: 'limit' };
       const attempt = { attemptId: randomUUID(), digest: command.digest };
@@ -209,17 +223,22 @@ export class UsageLedger {
     return this.db.prepare('SELECT blocked FROM policy WHERE singleton=1').get()?.blocked !== 0;
   }
 
-  status(scope: Scope, operationId?: string): HeadingBudgetStatus {
-    return this.attemptStatus(this.scopedRow(scope, operationId), this.blocked());
+  private operationStatus(scope: Scope, operationId: string | undefined, row: Row | undefined, blocked: boolean): HeadingBudgetStatus {
+    if (!row && operationId && this.db.prepare('SELECT 1 FROM refused_operations WHERE operation_id=? AND account=? AND project=?')
+      .get(operationId, scope.account, scope.projectId)) return { state: 'NOT_ADMITTED' };
+    return this.attemptStatus(row, blocked);
   }
 
-  snapshot(scope: Scope, operationId?: string): HeadingBudgetSnapshot {
-    return this.transaction(() => {
+  status(scope: Scope, operationId?: string): HeadingBudgetStatus {
+    return this.operationStatus(scope, operationId, this.scopedRow(scope, operationId), this.blocked());
+  }
+
+  snapshot(scope: Scope, operationId?: string, confirmUnregistered = false): HeadingBudgetSnapshot {
+    const read = (): HeadingBudgetSnapshot => {
       const row = this.scopedRow(scope, operationId);
       const blocked = this.blocked();
-      const status = this.attemptStatus(row, blocked);
       return {
-        status,
+        status: this.operationStatus(scope, operationId, row, blocked),
         quote: {
           reserveUnits: this.policy.reserve,
           // A quote reveals eligibility, not other projects' or accounts' share of the test balance.
@@ -227,7 +246,18 @@ export class UsageLedger {
           heldUnits: row && row.charged === null ? row.reserved : 0,
         },
       };
-    }, 'BEGIN');
+    };
+    const snapshot = this.transaction(read, 'BEGIN');
+    if (!confirmUnregistered || !operationId || snapshot.status.state !== 'NONE') return snapshot;
+    return this.transaction(() => {
+      // Only a committed refusal can retire an absent ID. Reservation checks this
+      // fence under the same writer lock. Every dispatch requires a durable attempt.
+      this.db.prepare(`INSERT INTO refused_operations(operation_id,account,project)
+        SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM attempts WHERE operation_id=?)
+        AND (SELECT blocked FROM policy WHERE singleton=1)=0 ON CONFLICT(operation_id) DO NOTHING`)
+        .run(operationId, scope.account, scope.projectId, operationId);
+      return read();
+    });
   }
 
   recover(readUsage: (attempt: BudgetAttempt) => FakeUsage | undefined) {

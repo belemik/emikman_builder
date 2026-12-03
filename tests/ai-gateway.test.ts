@@ -321,3 +321,71 @@ test('SQLite failure before admission calls no provider; failure during settle i
   f.reopen();
   f.report('busy storage recovered', [1,1,1,7,'SETTLED',1]);
 });
+
+test('pre-reserve contention needs a fenced check before a fresh Fake request may proceed', async t => {
+  const f = budgetFixture(t);
+  const blocker = new DatabaseSync(join(f.directory, 'ai-budget.sqlite'));
+  const propose = createHeadingGateway(fakeHeadingProvider(value), policy);
+  const original = f.command();
+  try {
+    blocker.exec('BEGIN IMMEDIATE');
+    assert.deepEqual(await propose(input, dispatchFakeWithBudget(f.ledger, original, f.send)), rejected('AI_BUDGET_UNAVAILABLE'));
+    assert.deepEqual(f.ledger.snapshot(original, original.operationId).status, { state: 'NONE' });
+    assert.throws(() => f.ledger.snapshot(original, original.operationId, true), /locked/);
+    f.report('before verified refusal', [0,0,0,10,'EMPTY',0]);
+    blocker.exec('ROLLBACK');
+    assert.deepEqual(f.ledger.snapshot(original, original.operationId, true).status, { state: 'NOT_ADMITTED' });
+    assert.deepEqual(await propose(input, dispatchFakeWithBudget(f.ledger, original, f.send)), rejected('AI_ADMISSION_REFUSED'));
+    f.report('committed refusal and replay', [0,0,0,10,'EMPTY',0]);
+    assert.equal((await propose(input, dispatchFakeWithBudget(f.ledger, f.command(), f.send))).kind, 'proposal');
+    f.report('fresh user intent', [1,1,1,7,'SETTLED',1]);
+  } finally { blocker.close(); }
+});
+
+for (const failure of ['reserve commit response lost', 'claim busy'] as const) {
+  test(`an admitted reservation survives ${failure} without a provider call or refusal proof`, async t => {
+    const f = budgetFixture(t);
+    const ledger = f.ledger;
+    const reserve = ledger.reserve.bind(ledger);
+    const claim = ledger.claim.bind(ledger);
+    const blocker = new DatabaseSync(join(f.directory, 'ai-budget.sqlite'));
+    const propose = createHeadingGateway(fakeHeadingProvider(value), policy);
+    const cmd = f.command();
+    try {
+      if (failure === 'reserve commit response lost') {
+        ledger.reserve = input => { reserve(input); throw Error('Synthetic loss of commit acknowledgement'); };
+      } else {
+        ledger.claim = attempt => { blocker.exec('BEGIN IMMEDIATE'); return claim(attempt); };
+      }
+      assert.deepEqual(await propose(input, dispatchFakeWithBudget(ledger, cmd, f.send)),
+        rejected(failure === 'claim busy' ? 'AI_STATUS_REQUIRED' : 'AI_BUDGET_UNAVAILABLE'));
+      if (blocker.isTransaction) blocker.exec('ROLLBACK');
+      ledger.reserve = reserve;
+      ledger.claim = claim;
+      assert.deepEqual(ledger.snapshot(cmd, cmd.operationId, true).status, { state: 'UNKNOWN' });
+      assert.deepEqual(await propose(input, dispatchFakeWithBudget(ledger, cmd, f.send)), rejected('AI_STATUS_REQUIRED'));
+      assert.deepEqual(await propose(input, dispatchFakeWithBudget(ledger, f.command(), f.send)), rejected('AI_SCOPE_BLOCKED'));
+      f.report(failure, [0,1,0,4,'RESERVED',0]);
+      f.reopen();
+      assert.deepEqual(f.ledger.snapshot(cmd, cmd.operationId, true).status, { state: 'RELEASED', units: 0 });
+      f.report(failure + ' after stopped-process recovery', [0,1,0,10,'RELEASED',0]);
+    } finally { blocker.close(); }
+  });
+}
+
+test('failure writing the reservation event rolls back and stays ambiguous until explicit confirmation', async t => {
+  const f = budgetFixture(t);
+  const control = new DatabaseSync(join(f.directory, 'ai-budget.sqlite'));
+  const propose = createHeadingGateway(fakeHeadingProvider(value), policy);
+  const cmd = f.command();
+  try {
+    control.exec(`CREATE TRIGGER test_fail_reservation BEFORE INSERT ON events WHEN NEW.kind='RESERVED'
+      BEGIN SELECT RAISE(ABORT,'synthetic event failure'); END`);
+    assert.deepEqual(await propose(input, dispatchFakeWithBudget(f.ledger, cmd, f.send)), rejected('AI_BUDGET_UNAVAILABLE'));
+    assert.deepEqual(f.ledger.snapshot(cmd, cmd.operationId).status, { state: 'NONE' });
+    f.report('transaction rollback before confirmation', [0,0,0,10,'EMPTY',0]);
+    assert.deepEqual(f.ledger.snapshot(cmd, cmd.operationId, true).status, { state: 'NOT_ADMITTED' });
+    assert.deepEqual(await propose(input, dispatchFakeWithBudget(f.ledger, cmd, f.send)), rejected('AI_ADMISSION_REFUSED'));
+    f.report('transaction rollback confirmed', [0,0,0,10,'EMPTY',0]);
+  } finally { control.close(); }
+});

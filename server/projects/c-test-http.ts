@@ -47,7 +47,7 @@ export interface CTestOptions {readonly main?:string;readonly ledger?:string;rea
   readonly record:(entry:CRequestDiagnostic)=>void;
  };readonly beforeDispatch?:()=>Promise<void>;readonly beforeDelivery?:()=>Promise<void>;readonly fault?:()=>CJob['fault'];readonly dropCommittedOnce?:boolean;readonly webPageProfile?:{readonly assets?:ReadonlyMap<string,CWebAsset>;readonly dropEditResponseOnce?:boolean;readonly dropSiteResponseOnce?:boolean;readonly dropShellResponseOnce?:boolean;readonly port?:number;readonly workspace?:true;readonly site?:true;readonly components?:true;readonly headingProposal?:{
   readonly parse:typeof parseHeadingProposal;readonly propose:ReturnType<typeof createPilotHeadingProposal>;
-  readonly budgetStatus?:(account:string,projectId:string,operationId?:string)=>HeadingBudgetSnapshot;
+  readonly budgetStatus?:(account:string,projectId:string,operationId?:string,confirmUnregistered?:boolean)=>HeadingBudgetSnapshot;
   readonly approval?:ReturnType<typeof createHeadingApproval>;
  };readonly browserAccess?:{readonly claim:(code:string)=>string|null;readonly resolve:(handle:string)=>string|null;readonly revoke?:(handle:string)=>void;
   readonly devPassword?:{readonly verify:(password:Uint8Array)=>Promise<'ok'|'denied'|'limited'|'unconfigured'>;readonly grantOwner:()=>string|null};
@@ -290,7 +290,7 @@ export async function startCTestHttp(options:CTestOptions={}) {
     ],'dispatch');
     if(grant.kind!=='test-authorized'||!boundary.canDeliver(grant.delivery,lease.key))cFail(403,'C_ACCESS');
     let budget:HeadingBudgetSnapshot;
-    try{budget=budgetStatus(grant.accountId,query.projectId,query.operationId);}
+    try{budget=budgetStatus(grant.accountId,query.projectId,query.operationId,query.confirmUnregistered);}
     catch{cFail(503,'C_RECOVERY');}
     send(res,200,JSON.stringify({scope,result:budget.status,budget}));return;
    }
@@ -386,7 +386,7 @@ export async function startCTestHttp(options:CTestOptions={}) {
     }
     send(res,checked.kind==='proposal'?200:checked.code==='STALE_BASE'||checked.code==='AI_OPERATION_CONFLICT'?409
      :checked.code==='AI_BUDGET_UNAVAILABLE'||checked.code==='AI_STATUS_REQUIRED'||checked.code==='AI_SCOPE_BLOCKED'?503
-     :checked.code==='AI_BUDGET_EXHAUSTED'||checked.code==='AI_NOT_ADMITTED'?429:422,JSON.stringify({scope,result:checked,budget}));
+     :checked.code==='AI_BUDGET_EXHAUSTED'||checked.code==='AI_NOT_ADMITTED'||checked.code==='AI_ADMISSION_REFUSED'?429:422,JSON.stringify({scope,result:checked,budget}));
     return;
    }
    const body=query?pages.page(delivery.accountId,query,reply.body,JSON.stringify(ledger.meta())):reply.body;

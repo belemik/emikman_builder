@@ -29,7 +29,7 @@ function readBudget(value: unknown): HeadingBudgetSnapshot | null {
   if (!quote || !units(quote.reserveUnits) || !quote.reserveUnits || !units(quote.heldUnits)
     || quote.heldUnits > quote.reserveUnits || typeof quote.reserveAvailable !== 'boolean') return null;
   const estimate = { reserveUnits: quote.reserveUnits, heldUnits: quote.heldUnits, reserveAvailable: quote.reserveAvailable };
-  if (status?.state === 'NONE' || status?.state === 'UNKNOWN' || status?.state === 'BLOCKED') {
+  if (status?.state === 'NONE' || status?.state === 'UNKNOWN' || status?.state === 'BLOCKED' || status?.state === 'NOT_ADMITTED') {
     if (status.state !== 'UNKNOWN' && estimate.heldUnits !== 0) return null;
     return { status: { state: status.state }, quote: estimate };
   }
@@ -75,13 +75,13 @@ async function requestHeading(token: string, pin: HeadingProposalPin, prompt: st
   return { diff: proposal.scopeDiff, command, budget };
 }
 
-async function readBudgetStatus(token: string, projectId: string, signal: AbortSignal, operationId?: string) {
+async function readBudgetStatus(token: string, projectId: string, signal: AbortSignal, operationId?: string, confirmUnregistered = false) {
   const profile = HEADING_BUDGET_STATUS_PROFILE;
   const response = await fetch(HEADING_BUDGET_STATUS_ROUTE, {
     method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
     signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', 'x-test-decoder-profile': profile },
-    body: JSON.stringify({ profile, projectId, ...(operationId ? { operationId } : {}) }),
+    body: JSON.stringify({ profile, projectId, ...(operationId ? { operationId, ...(confirmUnregistered ? { confirmUnregistered: true } : {}) } : {}) }),
   });
   if (response.status === 401 || response.status === 403) throw Error('ACCESS');
   if (!response.ok) throw Error('AI_STATUS_REQUIRED');
@@ -161,15 +161,17 @@ export function AIHeading({ token, pin, before, contract, title, disabled, local
   }, [open]);
   function showTerminal(snapshot: HeadingBudgetSnapshot, hasProposal: boolean) {
     const { status } = snapshot;
-    if (status.state !== 'SETTLED' && status.state !== 'RELEASED') return false;
+    if (status.state !== 'SETTLED' && status.state !== 'RELEASED' && status.state !== 'NOT_ADMITTED') return false;
     setQuote(snapshot.quote);
     setPhase('complete');
     const pageStatus = hasProposal ? ' Проверено одно изменённое поле. Версия страницы прежняя.' : '';
     if (status.state === 'SETTLED') {
       const unavailable = hasProposal ? '' : 'Расход подтверждён. Текст предложения недоступен. ';
       setBudgetMessage(`${unavailable}Списано: ${status.units} тест. ед.${pageStatus}`);
-    } else {
+    } else if (status.state === 'RELEASED') {
       setBudgetMessage(`Подтверждено отсутствие расхода. Резерв освобождён.${pageStatus}`);
+    } else {
+      setBudgetMessage('Запрос не был зарегистрирован и не отправлен. Можно подготовить новый запрос.');
     }
     return true;
   }
@@ -180,14 +182,14 @@ export function AIHeading({ token, pin, before, contract, title, disabled, local
     setPhase('ready');
     input.current?.focus();
   }
-  async function checkStatus() {
+  async function checkStatus(confirmUnregistered = false) {
     if (disabled || inFlight.current) return;
     const controller = new AbortController();
     inFlight.current = controller;
     setChecking(true); setPhase('check'); setError('');
     try {
       const pendingId = remembered();
-      const snapshot = await readBudgetStatus(token, projectId, controller.signal, pendingId);
+      const snapshot = await readBudgetStatus(token, projectId, controller.signal, pendingId, confirmUnregistered);
       if (inFlight.current !== controller || controller.signal.aborted) return;
       setQuote(snapshot.quote);
       const { state } = snapshot.status;
@@ -235,8 +237,6 @@ export function AIHeading({ token, pin, before, contract, title, disabled, local
           return;
         }
         if (budget && !notAdmitted) {
-          // Admission refused because the scope already has an outstanding operation.
-          if (code === 'AI_SCOPE_BLOCKED') remember();
           setBudgetMessage(code === 'ACCESS' ? messages.ACCESS : uncertainBudget(snapshot?.quote.heldUnits));
           setPhase('check');
         } else {
@@ -277,7 +277,7 @@ export function AIHeading({ token, pin, before, contract, title, disabled, local
         {budget && phase === 'complete' && <button type="button" className="z-button"
           onClick={prepareNewIntent}>Подготовить новый запрос</button>}
         {budget && phase === 'check' && <button ref={statusButton} type="button" className="z-button" aria-disabled={checking || undefined}
-          onClick={() => void checkStatus()}>Проверить статус</button>}
+          onClick={() => void checkStatus(true)}>Проверить статус</button>}
         {error && <p role="alert" className="live-ai-error">{error}</p>}
         <p role="status" className="live-ai-status">{busy
           ? budget && quote ? `Проверяем бюджет и резервируем до ${quote.reserveUnits} тест. ед. для запроса…` : 'Готовим предложение…'

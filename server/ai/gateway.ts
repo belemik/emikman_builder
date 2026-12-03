@@ -31,7 +31,7 @@ interface GatewayPolicy {
   readonly outputTokenBudget: number;
 }
 
-export type BudgetFailure = 'AI_BUDGET_EXHAUSTED' | 'AI_STATUS_REQUIRED' | 'AI_SCOPE_BLOCKED' | 'AI_OPERATION_CONFLICT' | 'AI_BUDGET_UNAVAILABLE' | 'AI_NOT_ADMITTED';
+export type BudgetFailure = 'AI_BUDGET_EXHAUSTED' | 'AI_STATUS_REQUIRED' | 'AI_SCOPE_BLOCKED' | 'AI_OPERATION_CONFLICT' | 'AI_BUDGET_UNAVAILABLE' | 'AI_NOT_ADMITTED' | 'AI_ADMISSION_REFUSED';
 type DispatchReply = { raw: string } | { code: BudgetFailure | 'PROVIDER_ERROR' };
 export type BudgetDispatch = (request: HeadingRequest, signal: AbortSignal) => Promise<DispatchReply>;
 
@@ -44,13 +44,15 @@ export function dispatchFakeWithBudget(ledger: UsageLedger, command: BudgetComma
       if (admission.kind !== 'admitted') {
         const code = {
           limit: 'AI_BUDGET_EXHAUSTED', status: 'AI_STATUS_REQUIRED',
-          conflict: 'AI_OPERATION_CONFLICT', blocked: 'AI_SCOPE_BLOCKED', denied: 'AI_NOT_ADMITTED',
+          conflict: 'AI_OPERATION_CONFLICT', blocked: 'AI_SCOPE_BLOCKED', denied: 'AI_NOT_ADMITTED', refused: 'AI_ADMISSION_REFUSED',
         } as const;
         return { code: code[admission.kind] };
       }
       attempt = admission.attempt;
-      if (!ledger.claim(attempt)) return { code: 'AI_STATUS_REQUIRED' };
     } catch { return { code: 'AI_BUDGET_UNAVAILABLE' }; }
+    try {
+      if (!ledger.claim(attempt)) return { code: 'AI_STATUS_REQUIRED' };
+    } catch { return { code: 'AI_STATUS_REQUIRED' }; }
 
     const recordUnknown = () => {
       try { ledger.unknown(attempt); } catch { /* The durable dispatch marker still holds the reserve. */ }
