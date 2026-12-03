@@ -5,6 +5,34 @@ import { Avatar, CloseButton, Icon } from '../ui';
 import { Popover, containDialogTab } from './Overlays';
 import type { MockProject } from './model';
 
+export function ShellHeader({ identity, context, theme, actions, className }: {
+  identity: ReactNode; context?: ReactNode; theme: ReactNode; actions?: ReactNode; className?: string;
+}) {
+  return <header className={className ? 'zs-shell-header ' + className : 'zs-shell-header'}>
+    <div className="zs-shell-identity">{identity}</div>
+    {context && <div className="zs-shell-context">{context}</div>}
+    <div className="zs-shell-actions">{theme}{actions}</div>
+  </header>;
+}
+
+export function ShellSidebar({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
+  return <aside className={className ? 'zs-shell-rail ' + className : 'zs-shell-rail'} aria-label={label}>{children}</aside>;
+}
+
+export function ShellNavbar({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
+  return <nav className={className ? 'zs-shell-navbar ' + className : 'zs-shell-navbar'} aria-label={label}>{children}</nav>;
+}
+
+export function ShellNavGroup({ children }: { children: ReactNode }) {
+  return <div className="zs-shell-nav-group">{children}</div>;
+}
+
+export function ShellLocation({ section }: { section: string }) {
+  return <div className="zs-shell-location">
+    <span>Workspace</span><strong title={section}>{section}</strong>
+  </div>;
+}
+
 export function useNarrow() {
   const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 800px)').matches);
   useEffect(() => {
@@ -50,23 +78,23 @@ export function Sidebar({ mobile, allProjects, recentIds, currentProject, sectio
   onSettings: () => void; onHelp: () => void; onTechnical: () => void; user?: User; accountAction?: ReactNode; onDemoExit?: () => void;
 }) {
   return <div className="z-side-content">
-    <div className="z-side-head"><button type="button" className="z-brand" aria-label="ЗАРЯ — главная Workspace" onClick={onHome}><BrandMark />ЗАРЯ</button>
-      {mobile ? <CloseButton size="l" label="Закрыть меню" onClick={onToggle} /> : <button className="z-icon z-button" type="button" aria-label="Скрыть меню" onClick={onToggle}><Icon name="arrow-down" /></button>}
+    <div className="z-side-head zs-shell-rail-heading"><button type="button" className="z-brand" aria-label="ЗАРЯ — главная Workspace" onClick={onHome}><BrandMark />ЗАРЯ</button>
+      {mobile && <CloseButton size="l" label="Закрыть меню" onClick={onToggle} />}
     </div>
     <button type="button" className="z-new-chat" onClick={onNewChat}><Icon name="plus" />Новый чат</button>
-    <nav className="z-side-scroll" aria-label="Проекты и недавние">
-      <div className="zs-nav-links">
+    <ShellNavbar label="Проекты и недавние" className="z-side-scroll">
+      <ShellNavGroup>
         <button aria-current={section === 'Главная' ? 'page' : undefined} onClick={onHome}><Glyph name="home" />Главная</button>
         <button aria-current={section === 'Проекты' ? 'page' : undefined} onClick={onAll}><Glyph name="folder" />Проекты</button>
         <button aria-current={section === 'AI-чат' ? 'page' : undefined} onClick={onChat}><Glyph name="chat" />AI-чат</button>
         <button aria-current={section === 'Дизайн-системы' ? 'page' : undefined} onClick={onLibraries}><Glyph name="grid" />Дизайн-системы</button>
         <button onClick={onHistory}><Glyph name="history" />История</button>
         {onPersonal && <button aria-current={section === 'Мои проекты' ? 'page' : undefined} onClick={onPersonal}><Glyph name="folder" />Мои проекты</button>}
-      </div>
+      </ShellNavGroup>
       <SidebarSection title="Недавние"><p className="z-sr">Примеры и открытия в этой демосессии</p>
         {recentIds.map(id => allProjects.find(project => project.id === id)).filter((item): item is MockProject => !!item).map(project => <button type="button" key={project.id} aria-current={currentProject === project.id ? 'page' : undefined} onClick={() => onProject(project.id)}><Glyph name="page" />{project.name}</button>)}
       </SidebarSection>
-    </nav>
+    </ShellNavbar>
     <ProfileMenu onSettings={onSettings} onHelp={onHelp} onTechnical={onTechnical} user={user} accountAction={accountAction} onDemoExit={onDemoExit} />
   </div>;
 }

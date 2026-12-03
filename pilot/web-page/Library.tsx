@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEven
 import { BrandMark, Glyph } from '../../src/studio/Controls';
 import { ThemeSelect } from '../../src/studio/Theme';
 import { ComponentBoard } from '../../src/studio/ComponentBoard';
+import { ShellHeader, ShellLocation, ShellNavbar, ShellNavGroup, ShellSidebar, useNarrow } from '../../src/workspace/Navigation';
 import { Modal } from '../../src/workspace/Overlays';
 import { WebPageRenderer } from '../../src/web-page/WebPageRenderer';
 import type { EditableWebPage } from '../../src/web-page/component-page';
@@ -52,6 +53,7 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  const [notice,J]=useState(''),[covers,C]=useState<Record<string,EditableWebPage>>({});
  const [locatorText,setLocatorText]=useState(''),[locatorError,setLocatorError]=useState('');
  const [createError,setCreateError]=useState(false);
+ const narrow = useNarrow();
  const createStatusId = useId();
  const createInput = useRef<HTMLInputElement>(null);
  const createButton = useRef<HTMLButtonElement>(null);
@@ -60,6 +62,16 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  const openStudiosTitle=useId();
  const dirty=(id:string)=>activity[id]?.dirty??false;
  const focusHeading=useRef<HTMLHeadingElement>(null), menuTrigger=useRef<HTMLButtonElement|null>(null);
+ const drawerTrigger = useRef<HTMLButtonElement>(null);
+ useEffect(() => {
+   if (narrow || !drawer) return;
+   D(false);
+   requestAnimationFrame(() => {
+     if (document.activeElement === document.body || document.activeElement === drawerTrigger.current) {
+       focusHeading.current?.focus({ preventScroll: true });
+     }
+   });
+ }, [narrow, drawer]);
  const coverKeysSeen=useRef(new Set<string>()), coverAbort=useRef<AbortController>(null);
  const opener=useRef<{projectId:string; buttonId:string}>(null);
  const projects=useMemo(()=>{const groups=new Map<string,Doc[]>();for(const d of documents){const id=d.revision.projectId;if(!groups.has(id))groups.set(id,[]);groups.get(id)!.push(d)}
@@ -157,8 +169,8 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  }
  function star(id:string){P(p=>({...p,stars:p.stars.includes(id)?p.stars.filter(x=>x!==id):[...p.stars,id]}));K('');menuTrigger.current?.focus()}
  useEffect(()=>{if(!menu)return;const close=(e:PointerEvent)=>{if(!(e.target as Element).closest('.lib-more'))K('')};const key=(e:KeyboardEvent)=>{if(e.key==='Escape'){K('');menuTrigger.current?.focus()}};document.addEventListener('pointerdown',close);document.addEventListener('keydown',key);return()=>{document.removeEventListener('pointerdown',close);document.removeEventListener('keydown',key)}},[menu]);
- const navItems=<>{nav.map((group,i)=><div className="lib-nav-group" key={i}>{group.map(([label,icon])=><button key={label} aria-current={section===label?'page':undefined} onClick={()=>go(label)}>
- <Glyph name={icon}/><span>{label}</span>{concepts[label]&&<small aria-label="Запланировано">план</small>}</button>)}</div>)}</>;
+ const navItems=<>{nav.map((group,i)=><ShellNavGroup key={i}>{group.map(([label,icon])=><button key={label} aria-current={section===label?'page':undefined} onClick={()=>go(label)}>
+ <Glyph name={icon}/><span>{label}</span>{concepts[label]&&<small aria-label="Запланировано">план</small>}</button>)}</ShellNavGroup>)}</>;
  useEffect(()=>{if(truncated&&sort==='pages')T('name')},[truncated,sort]);
  const when=(p:typeof projects[number])=>prefs.modified[p.id]?.revision===p.doc.revision.id?prefs.modified[p.id].date:0;
  const filtered=projects.filter(p=>(section!=='Избранное'||prefs.stars.includes(p.id))&&(section!=='Недавние'||prefs.seen[p.id])&&
@@ -198,8 +210,20 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  }
  const isHome=section==='Главная', isLibrary=['Все проекты','Мои проекты','Избранное','Недавние'].includes(section);
  return <><div className="lib-frame" hidden={!!active}>
- <aside className="lib-side"><div className="lib-brand"><BrandMark/>ЗАРЯ</div><nav aria-label="Рабочее пространство">{navItems}</nav></aside>
- <main className="lib-main"><header className="lib-bar"><button className="lib-menu-btn z-button" aria-label="Открыть навигацию" onClick={()=>D(true)}><Glyph name="panel"/></button><span>Workspace <b>/</b> {section}</span><div><ThemeSelect/><button className="z-button z-primary" ref={createButton} disabled={!canCreate} onClick={event=>openCreate(event.currentTarget)}><Glyph name="plus"/>Создать проект</button></div></header>
+ {!narrow && <ShellSidebar label="Разделы Workspace">
+   <div className="zs-shell-rail-heading lib-brand"><BrandMark />ЗАРЯ</div>
+   <ShellNavbar label="Рабочее пространство">{navItems}</ShellNavbar>
+ </ShellSidebar>}
+ <main className="lib-main">
+ <ShellHeader identity={<>
+   {narrow && <button ref={drawerTrigger} type="button" className="z-button zs-shell-icon" data-menu-trigger
+     aria-label="Открыть навигацию" aria-haspopup="dialog" aria-expanded={drawer} onClick={() => D(true)}><Glyph name="panel" /></button>}
+   <ShellLocation section={section} />
+ </>} theme={<ThemeSelect />} actions={
+   <button className="z-button z-primary" ref={createButton} disabled={!canCreate} onClick={event => openCreate(event.currentTarget)}>
+     <Glyph name="plus" />Создать проект
+   </button>
+ } />
  <div className="lib-body"><h1 ref={focusHeading} tabIndex={-1}>{isHome?'С чего начнём?':section}</h1>
  {feedback}
  {Object.keys(tabs).length>0&&<section className="lib-open-studios" aria-labelledby={openStudiosTitle}>
@@ -238,7 +262,7 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  {locatorError&&<p role="alert">{locatorError}</p>}<button className="z-button" disabled={busy||!locatorText.trim()}>Открыть ревизию</button>
  </form></details>}
  <div role="status">{notice}</div></div></main>
- <Modal open={drawer} title="Навигация" onClose={()=>D(false)}><nav className="lib-mobile-nav">{navItems}</nav></Modal>
+ <Modal open={narrow && drawer} title="Навигация" onClose={()=>D(false)} returnFocusRef={drawerTrigger}><ShellNavbar label="Рабочее пространство">{navItems}</ShellNavbar></Modal>
  <Modal open={dialog.startsWith('rename:')} title="Название в библиотеке" onClose={()=>M('')}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(!name.trim())return;P(p=>({...p,names:{...p.names,[dialog.slice(7)]:name.trim()}}));M('');requestAnimationFrame(()=>menuTrigger.current?.focus())}}><label>Название проекта<input maxLength={100} required value={name} onChange={e=>N(e.target.value)}/></label><p>Отображается в этой вкладке. Заголовки страниц сохраняются отдельно.</p><button className="z-button z-primary" disabled={!name.trim()}>Применить название</button></form></Modal>
  <Modal open={(dialog==='create'||restoreCreate)&&!requiresReauth} title="Создать проект" dismissLabel="Отмена"
    onClose={cancelCreate} initialFocusRef={createInput} returnFocusRef={createReturnFocus}>

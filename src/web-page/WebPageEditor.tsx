@@ -3,11 +3,11 @@ import { WebPageRenderer } from './WebPageRenderer';
 import { SECTION_LIMIT } from './component-page';
 import { SectionInspector } from './SectionInspector';
 import type { EventSession as Session } from './useEventSession';
-import { BrandMark, Glyph, PanelHeading, Status } from '../studio/Controls';
+import { Glyph, PanelHeading, Status } from '../studio/Controls';
 import { ThemeSelect } from '../studio/Theme';
 import { Modal } from '../workspace/Overlays';
 import { WebPageLayers, layers, sectionLayer, type Layer, type SharedLayer } from './WebPageLayers';
-import { useNarrow } from '../workspace/Navigation';
+import { ShellHeader, ShellSidebar, useNarrow } from '../workspace/Navigation';
 
 export { useEventSession } from './useEventSession';
 
@@ -165,13 +165,19 @@ export function WebPageEditor({ session, onBack, storageControls, projectLabel, 
     return <Inspector session={session} layer={activeLayer} onPreview={onPreview} />;
   }
   return <main ref={shell} className="ze-shell" data-preview={preview}>
-    <header className="ze-toolbar"><div className="ze-identity"><button onClick={onBack} className="ze-back" aria-label="К Workspace"><BrandMark /><Glyph name="back" /></button>
-      <div><small>{storageControls ? (projectLabel ?? 'Синтетический режим') : 'Открытые мастерские · Шаблон'}</small><h1 ref={title} tabIndex={-1}>{pageTitle}</h1></div></div>
+    <ShellHeader className="ze-toolbar" identity={<>
+      <button type="button" onClick={onBack} className="z-button zs-shell-icon" aria-label="К Workspace"><Glyph name="back" /></button>
+      <div className="ze-identity">
+        <small title={projectLabel}>{storageControls ? (projectLabel ?? 'Синтетический режим') : 'Открытые мастерские · Шаблон'}</small>
+        <h1 ref={title} tabIndex={-1} title={pageTitle}>{pageTitle}</h1>
+      </div>
+      {!storageControls && <Status tone={session.dirty ? 'draft' : session.feedback === 'Применено в сессии' ? 'ok' : 'neutral'}>{status}</Status>}
+    </>} context={
       <div className="zs-switch ze-devices" role="group" aria-label="Размер страницы">{(Object.keys(deviceIcons) as Device[]).map(value =>
-        <button key={value} aria-label={value} title={value} aria-pressed={device === value} onClick={() => setDevice(value)}><Glyph name={deviceIcons[value]} /></button>)}</div>
-      <div className="ze-actions"><ThemeSelect />{!storageControls && <Status tone={session.dirty ? 'draft' : session.feedback === 'Применено в сессии' ? 'ok' : 'neutral'}>{status}</Status>}
-        <button ref={previewTrigger} className="z-button" onClick={() => changePreview(!preview)} aria-label={preview ? 'В редактор' : 'Preview'}><Glyph name={preview ? 'back' : 'eye'} /><span>{preview ? 'В редактор' : 'Preview'}</span></button></div>
-    </header>
+        <button key={value} type="button" aria-label={value} title={value} aria-pressed={device === value} onClick={() => setDevice(value)}><Glyph name={deviceIcons[value]} /></button>)}</div>
+    } theme={<ThemeSelect />} actions={
+      <button ref={previewTrigger} className="z-button ze-preview-action" onClick={() => changePreview(!preview)} aria-label={preview ? 'В редактор' : 'Preview'}><Glyph name={preview ? 'back' : 'eye'} /><span>{preview ? 'В редактор' : 'Preview'}</span></button>
+    } />
     {storageControls}
     {session.components && !preview && <div className="ze-history" role="group" aria-label="История действий страницы">
       <button type="button" className="z-button" disabled={!session.canUndo} onClick={() => session.travel('undo')}>Undo</button>
@@ -179,7 +185,7 @@ export function WebPageEditor({ session, onBack, storageControls, projectLabel, 
       <span aria-live="polite">{session.pending ? 'Примените или отмените черновики' : session.feedback}</span>
     </div>}
     {!accepted.valid ? <p role="alert">{accepted.issue.path} · {accepted.issue.message}</p> : <div className="ze-layout">
-      {!preview && !narrow && <aside className="ze-side"><PanelHeading icon="layers">Слои</PanelHeading>{tree}</aside>}
+      {!preview && !narrow && <ShellSidebar label="Слои" className="ze-side"><PanelHeading icon="layers">Слои</PanelHeading>{tree}</ShellSidebar>}
       <section className="ze-stage" aria-label={preview ? 'Preview WebPage' : 'Canvas WebPage'}>
         <div className="ze-stagebar"><span><Glyph name={preview ? 'eye' : 'window'} />{preview ? 'Preview' : 'Canvas'}{preview && session.pending && <small>{storageControls ? 'Применённая версия' : 'Подтверждённая версия'}</small>}</span>
           <label>Масштаб <select value={zoom} onChange={e => setZoom(e.target.value)} aria-label="Масштаб"><option value="fit">Вписать</option>{[0.5, 0.75, 1].map(z => <option key={z} value={z}>{z * 100}%</option>)}</select></label></div>

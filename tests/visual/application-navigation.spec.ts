@@ -90,3 +90,71 @@ for (const mobile of [false, true]) test(`W03a ${mobile ? 'Mobile' : 'Desktop'}:
   await expect(page.getByRole('heading', { name: 'Что создадим сегодня?' })).toBeVisible();
   expect(api).toEqual([]);
 });
+
+test('Unified chrome keeps the Workspace and Studio controls aligned across modes and widths', async ({ page }, info) => {
+  const writes: string[] = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname.includes('/commands/') && request.method() !== 'GET') writes.push(request.url());
+  });
+  const shell = page.locator('.zs-shell-header:visible');
+  const theme = shell.getByRole('combobox', { name: 'Тема оболочки' });
+  const dimensions = () => shell.evaluate(header => {
+    const css = getComputedStyle(header);
+    return [css.minBlockSize, css.paddingInlineStart, css.columnGap, getComputedStyle(header.querySelector('select')!).minBlockSize];
+  });
+  const expectFit = () => expect.poll(() => page.evaluate(() => {
+    const root = document.documentElement;
+    const visibleChrome = [...document.querySelectorAll('.zs-shell-header, .zs-shell-rail')].filter(el => el.getClientRects().length);
+    return Math.max(root.scrollWidth - root.clientWidth, ...visibleChrome.map(el => el.scrollWidth - el.clientWidth));
+  })).toBeLessThanOrEqual(0);
+
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  await page.goto('./?demo=workspace');
+  for (const width of [1920, 1440, 1024, 768, 390, 320]) {
+    const compact = width <= 800;
+    await page.setViewportSize({ width, height: 900 });
+    await expect(shell).toHaveCount(1);
+    const workspace = await dimensions();
+    const menu = shell.getByRole('button', { name: compact ? 'Открыть меню' : 'Скрыть меню' });
+    await expect(menu).toBeVisible();
+    if (compact) {
+      await menu.press('Enter');
+      const drawer = page.getByRole('dialog', { name: 'Мобильная навигация' });
+      await expect(drawer.getByRole('button', { name: 'Закрыть меню' })).toBeFocused();
+      await expect(drawer.getByRole('button', { name: 'Главная', exact: true })).toHaveAttribute('aria-current', 'page');
+      await page.keyboard.press('Escape');
+      await expect(menu).toBeFocused();
+      await expect(menu).toHaveCSS('outline-style', 'solid');
+    }
+
+    for (const mode of ['light', 'dark', 'system']) {
+      const expected = mode === 'system' ? 'dark' : mode;
+      await theme.selectOption(mode);
+      await expect(page.locator('.zs-platform:visible')).toHaveAttribute('data-zarya-scheme', expected);
+      await expectFit();
+      if (mode !== 'system') await page.screenshot({ path: info.outputPath(`workspace-${width}-${mode}.png`) });
+      await page.getByRole('button', { name: 'Страница события', exact: true }).click();
+      await expect(shell).toHaveCount(1);
+      expect(await dimensions()).toEqual(workspace);
+      await expect(theme).toHaveValue(mode);
+      await expect(shell.getByRole('button', { name: 'Preview', exact: true })).toBeVisible();
+      await expectFit();
+      expect(await shell.evaluate(header => getComputedStyle(header).transitionDuration)).toBe('0s');
+      if (mode !== 'system') await page.screenshot({ path: info.outputPath(`editor-${width}-${mode}.png`) });
+      await shell.getByRole('button', { name: 'К Workspace' }).click();
+      await expect(page.getByRole('button', { name: 'Страница события', exact: true })).toBeFocused();
+    }
+  }
+  expect(writes).toEqual([]);
+});
+
+test('Unified chrome keeps focus on its toggle when the mobile drawer becomes a desktop rail', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('./?demo=workspace');
+  await page.getByRole('button', { name: 'Открыть меню' }).press('Enter');
+  await expect(page.getByRole('dialog', { name: 'Мобильная навигация' })).toBeVisible();
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await expect(page.getByRole('dialog', { name: 'Мобильная навигация' })).not.toBeVisible();
+  await expect(page.getByRole('button', { name: 'Скрыть меню' })).toBeFocused();
+  await expect(page.getByRole('complementary', { name: 'Разделы Workspace' })).toBeVisible();
+});
