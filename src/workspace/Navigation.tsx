@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from 'react';
 import { BrandMark, Glyph } from '../studio/Controls';
 import type { User } from '../account';
 import { Avatar, CloseButton, Icon } from '../ui';
@@ -15,8 +15,8 @@ export function ShellHeader({ identity, context, theme, actions, className }: {
   </header>;
 }
 
-export function ShellSidebar({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
-  return <aside className={className ? 'zs-shell-rail ' + className : 'zs-shell-rail'} aria-label={label}>{children}</aside>;
+export function ShellSidebar({ label, children, className, ref }: { label: string; children: ReactNode; className?: string; ref?: Ref<HTMLElement> }) {
+  return <aside ref={ref} className={className ? 'zs-shell-rail ' + className : 'zs-shell-rail'} aria-label={label}>{children}</aside>;
 }
 
 export function ShellNavbar({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
@@ -42,6 +42,28 @@ export function useNarrow() {
     return () => media.removeEventListener('change', sync);
   }, []);
   return narrow;
+}
+
+/** Restore focus when the breakpoint unmounts the element that held it. */
+export function useResizeFocus<T extends HTMLElement>(restore: boolean, destination: RefObject<HTMLElement | null>) {
+  const source = useRef<T>(null);
+  const lostFocus = useRef(false);
+  const attach = useCallback((element: T | null) => {
+    const previous = source.current;
+    if (!element && previous) lostFocus.current = previous.contains(previous.ownerDocument.activeElement);
+    source.current = element;
+  }, []);
+  useLayoutEffect(() => {
+    const hadFocus = lostFocus.current;
+    lostFocus.current = false;
+    const target = destination.current;
+    if (!restore || !hadFocus || !target?.getClientRects().length) return;
+    const document = target.ownerDocument;
+    if (document.activeElement === document.body || document.activeElement === document.documentElement) {
+      target.focus({ preventScroll: true });
+    }
+  });
+  return attach;
 }
 
 function SidebarSection({ title, children }: { title: string; children: ReactNode }) {

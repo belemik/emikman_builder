@@ -7,7 +7,7 @@ import { Glyph, PanelHeading, Status } from '../studio/Controls';
 import { ThemeSelect } from '../studio/Theme';
 import { Modal } from '../workspace/Overlays';
 import { WebPageLayers, layers, sectionLayer, type Layer, type SharedLayer } from './WebPageLayers';
-import { ShellHeader, ShellSidebar, useNarrow } from '../workspace/Navigation';
+import { ShellHeader, ShellSidebar, useNarrow, useResizeFocus } from '../workspace/Navigation';
 
 export { useEventSession } from './useEventSession';
 
@@ -92,6 +92,7 @@ export function WebPageEditor({ session, onBack, storageControls, projectLabel, 
   const stage = useRef<HTMLDivElement>(null);
   const paper = useRef<HTMLDivElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
+  const attachMobileTools = useResizeFocus<HTMLDivElement>(!narrow, title);
   const inspectorTitle = useRef<HTMLHeadingElement>(null);
   const inspectorTrigger = useRef<HTMLButtonElement>(null);
   const previewTrigger = useRef<HTMLButtonElement>(null);
@@ -208,7 +209,7 @@ export function WebPageEditor({ session, onBack, storageControls, projectLabel, 
             <WebPageRenderer page={accepted.value} selectedSection={preview ? undefined : activeSection?.id}
               onSelectSection={preview ? undefined : (id, trigger) => select(sectionLayer(id), false, trigger)} />
             {shared?.render('site-footer', preview ? undefined : trigger => select('site-footer', false, trigger))}</div></div></div>
-        {narrow && !preview && <div className="ze-mobile-tools"><button aria-haspopup="dialog" onClick={e => {
+        {narrow && !preview && <div ref={attachMobileTools} className="ze-mobile-tools"><button aria-haspopup="dialog" onClick={e => {
           returnFocus.current = e.currentTarget; setPanel('layers');
         }}><Glyph name="layers" />Слои</button>
           <button ref={inspectorTrigger} aria-haspopup="dialog" onClick={e => {

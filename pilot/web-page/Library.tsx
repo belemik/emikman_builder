@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { BrandMark, Glyph } from '../../src/studio/Controls';
 import { ThemeSelect } from '../../src/studio/Theme';
 import { ComponentBoard } from '../../src/studio/ComponentBoard';
-import { ShellHeader, ShellLocation, ShellNavbar, ShellNavGroup, ShellSidebar, useNarrow } from '../../src/workspace/Navigation';
+import { ShellHeader, ShellLocation, ShellNavbar, ShellNavGroup, ShellSidebar, useNarrow, useResizeFocus } from '../../src/workspace/Navigation';
 import { Modal } from '../../src/workspace/Overlays';
 import { WebPageRenderer } from '../../src/web-page/WebPageRenderer';
 import type { EditableWebPage } from '../../src/web-page/component-page';
@@ -63,6 +63,7 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  const dirty=(id:string)=>activity[id]?.dirty??false;
  const focusHeading=useRef<HTMLHeadingElement>(null), menuTrigger=useRef<HTMLButtonElement|null>(null);
  const drawerTrigger = useRef<HTMLButtonElement>(null);
+ const attachDesktopRail = useResizeFocus(narrow, drawerTrigger);
  const triggerHadFocus = useRef(false);
  const attachDrawerTrigger = useCallback((element: HTMLButtonElement | null) => {
    const previous = drawerTrigger.current;
@@ -218,7 +219,7 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  }
  const isHome=section==='Главная', isLibrary=['Все проекты','Мои проекты','Избранное','Недавние'].includes(section);
  return <><div className="lib-frame" hidden={!!active}>
- {!narrow && <ShellSidebar label="Разделы Workspace">
+ {!narrow && <ShellSidebar ref={attachDesktopRail} label="Разделы Workspace">
    <div className="zs-shell-rail-heading lib-brand"><BrandMark />ЗАРЯ</div>
    <ShellNavbar label="Рабочее пространство">{navItems}</ShellNavbar>
  </ShellSidebar>}

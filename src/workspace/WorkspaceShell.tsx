@@ -4,7 +4,7 @@ import type { User } from '../account';
 import { applicationHref } from '../application/navigation';
 import { useWorkspaceTheme, ThemeSelect } from '../studio/Theme';
 import { workspaceTokens } from './presentation';
-import { MobileNavigation, ShellHeader, ShellLocation, ShellSidebar, Sidebar, useNarrow } from './Navigation';
+import { MobileNavigation, ShellHeader, ShellLocation, ShellSidebar, Sidebar, useNarrow, useResizeFocus } from './Navigation';
 import { Modal, WorkspaceHelp, WorkspaceSettings } from './Overlays';
 import { Thread } from './ChatComposer';
 import { ProjectCreationFlow } from './ProjectCreationFlow';
@@ -34,6 +34,8 @@ export function WorkspaceShell({ initial = initialWorkspaceState, active = true,
   const opener = useRef<HTMLButtonElement>(null);
   const restorePilotFocus = useRef(false);
   const theme = useWorkspaceTheme(); const narrow = useNarrow();
+  const menuTrigger = useRef<HTMLButtonElement>(null);
+  const attachDesktopRail = useResizeFocus(narrow, menuTrigger);
   const content = useRef<HTMLDivElement>(null);
   const [modal, setModal] = useState<'settings' | 'help' | 'source' | 'technical' | 'history' | null>(null);
   const [source, setSource] = useState('');
@@ -115,10 +117,10 @@ export function WorkspaceShell({ initial = initialWorkspaceState, active = true,
     </div>;
   }
   return <div className="zarya zs-platform" data-view={pilotOpen ? 'pilot' : state.view} data-zarya-mode={theme.mode} data-zarya-scheme={theme.scheme}>
-    {!narrow && menuShown && <ShellSidebar label="Разделы Workspace" className="z-sidebar">{sidebar(false)}</ShellSidebar>}
+    {!narrow && menuShown && <ShellSidebar ref={attachDesktopRail} label="Разделы Workspace" className="z-sidebar">{sidebar(false)}</ShellSidebar>}
     <div className="z-main">
       <ShellHeader className="z-header" identity={<>
-        <button type="button" className="z-button zs-shell-icon" data-menu-trigger
+        <button ref={menuTrigger} type="button" className="z-button zs-shell-icon" data-menu-trigger
           aria-label={!narrow && menuShown ? 'Скрыть меню' : 'Открыть меню'}
           aria-expanded={menuShown} aria-haspopup={narrow ? 'dialog' : undefined}
           onClick={narrow ? () => dispatch({ type: 'toggle-nav' }) : toggleDesktop}><Glyph name="panel" /></button>

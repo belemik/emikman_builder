@@ -110,7 +110,7 @@ test('Unified chrome keeps the Workspace and Studio controls aligned across mode
 
   await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
   await page.goto('./?demo=workspace');
-  for (const width of [1920, 1440, 1024, 768, 390, 320]) {
+  for (const width of [1920, 1440, 1024, 801, 800, 768, 390, 320]) {
     const compact = width <= 800;
     await page.setViewportSize({ width, height: 900 });
     await expect(shell).toHaveCount(1);
@@ -157,4 +157,59 @@ test('Unified chrome keeps focus on its toggle when the mobile drawer becomes a 
   await expect(page.getByRole('dialog', { name: 'Мобильная навигация' })).not.toBeVisible();
   await expect(page.getByRole('button', { name: 'Скрыть меню' })).toBeFocused();
   await expect(page.getByRole('complementary', { name: 'Разделы Workspace' })).toBeVisible();
+});
+
+for (const desktopWidth of [801, 1024]) test(`Workspace rail hands keyboard focus to the menu at ${desktopWidth} → 800`, async ({ page }) => {
+  const requests: string[] = [];
+  page.on('request', request => { if (new URL(request.url()).pathname.startsWith('/api/')) requests.push(request.url()); });
+  await page.setViewportSize({ width: desktopWidth, height: 900 });
+  await page.goto('./?demo=workspace');
+  const rail = page.getByRole('complementary', { name: 'Разделы Workspace' });
+  await rail.getByRole('button', { name: 'Проекты', exact: true }).focus();
+  await page.setViewportSize({ width: 800, height: 900 });
+  await expect(rail).toHaveCount(0);
+  const menu = page.getByRole('button', { name: 'Открыть меню', exact: true });
+  const theme = page.getByRole('combobox', { name: 'Тема оболочки' });
+  await expect(menu).toBeFocused();
+  await expect(menu).toHaveCSS('outline-style', 'solid');
+  await page.keyboard.press('Tab');
+  await expect(theme).toBeFocused();
+  await page.setViewportSize({ width: desktopWidth, height: 900 });
+  await expect(rail).toBeVisible();
+  await expect(theme).toBeFocused();
+  expect(requests).toEqual([]);
+});
+
+test('Studio restores focus from closed mobile Layers to the editor on desktop', async ({ page }) => {
+  const requests: string[] = [];
+  page.on('request', request => { if (new URL(request.url()).pathname.startsWith('/api/')) requests.push(request.url()); });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('./?demo=workspace');
+  await page.getByRole('button', { name: 'Страница события', exact: true }).click();
+  const layers = page.getByRole('button', { name: 'Слои', exact: true });
+  const heading = page.locator('.ze-identity h1');
+  const panel = page.getByRole('dialog', { name: 'Слои' });
+  await layers.focus();
+  await expect(panel).not.toBeVisible();
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await expect(layers).toHaveCount(0);
+  await expect(heading).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Desktop', exact: true })).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await layers.press('Enter');
+  const dismiss = panel.getByRole('button', { name: 'На холст' });
+  await expect(dismiss).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(dismiss).not.toBeFocused();
+  expect(await panel.evaluate(dialog => dialog.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press('Tab');
+  await expect(dismiss).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(layers).toBeFocused();
+  await layers.press('Enter');
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await expect(panel).not.toBeVisible();
+  await expect(heading).toBeFocused();
+  expect(requests).toEqual([]);
 });
