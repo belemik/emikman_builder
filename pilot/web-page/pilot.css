@@ -118,10 +118,9 @@ body { margin: 0; }
 
 .zs-platform .live-password-row .z-button { margin:0; align-self:stretch; }
 
-.live-site { width: min(100%, 76rem); margin-inline: auto; padding: clamp(12px, 3vw, 28px); min-width: 0; overflow: auto; }
-.live-site > header, .live-site-actions, .live-site-preview nav, .live-site-pages li > div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.live-site > header { justify-content: space-between; }
-.live-site h1 { margin-block: 0.2em; }
+.live-site { width: 100%; min-width: 0; overflow: auto; }
+.live-site-body { width: min(100%, 76rem); margin-inline: auto; padding: clamp(12px, 3vw, 28px); }
+.live-site-actions, .live-site-preview nav, .live-site-pages li > div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .live-site-note { max-width: 65ch; }
 .live-site .z-button { min-height: 36px; white-space: normal; overflow-wrap: anywhere; }
 .live-site-pages { list-style: none; padding: 0; display: grid; gap: 10px; }
