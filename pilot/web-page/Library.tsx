@@ -2,7 +2,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEven
 import { BrandMark, Glyph } from '../../src/studio/Controls';
 import { ThemeSelect } from '../../src/studio/Theme';
 import { ComponentBoard } from '../../src/studio/ComponentBoard';
-import { Modal } from '../../src/workspace/Overlays';
+import { ShellHeader, ShellLocation, ShellNavbar, ShellNavGroup, ShellSidebar, useNarrow, useResizeFocus } from '../../src/workspace/Navigation';
+import { Modal, isAvailableFocusTarget } from '../../src/workspace/Overlays';
 import { WebPageRenderer } from '../../src/web-page/WebPageRenderer';
 import type { EditableWebPage } from '../../src/web-page/component-page';
 import type { WebPageDocumentSummary as Doc } from '../../src/projects/web-page-repository.dto';
@@ -52,6 +53,7 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  const [notice,J]=useState(''),[covers,C]=useState<Record<string,EditableWebPage>>({});
  const [locatorText,setLocatorText]=useState(''),[locatorError,setLocatorError]=useState('');
  const [createError,setCreateError]=useState(false);
+ const narrow = useNarrow();
  const createStatusId = useId();
  const createInput = useRef<HTMLInputElement>(null);
  const createButton = useRef<HTMLButtonElement>(null);
@@ -60,8 +62,35 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  const openStudiosTitle=useId();
  const dirty=(id:string)=>activity[id]?.dirty??false;
  const focusHeading=useRef<HTMLHeadingElement>(null), menuTrigger=useRef<HTMLButtonElement|null>(null);
+ const drawerTrigger = useRef<HTMLButtonElement>(null);
+ const attachDesktopRail = useResizeFocus(narrow, drawerTrigger);
+ const attachDrawerTrigger = useResizeFocus(!narrow, focusHeading, drawerTrigger);
+ useEffect(() => { if (!narrow) D(false); }, [narrow]);
  const coverKeysSeen=useRef(new Set<string>()), coverAbort=useRef<AbortController>(null);
  const opener=useRef<{projectId:string; buttonId:string}>(null);
+ const libraryFrame = useRef<HTMLDivElement>(null);
+ const navigationFocusFrame = useRef<number | null>(null);
+ const cancelNavigationFocus = useCallback(() => {
+   if (navigationFocusFrame.current === null) return;
+   cancelAnimationFrame(navigationFocusFrame.current);
+   navigationFocusFrame.current = null;
+ }, []);
+ useEffect(() => cancelNavigationFocus, [cancelNavigationFocus]);
+
+ function scheduleNavigationFocus(area: () => HTMLElement | null, resolve: (host: HTMLElement) => HTMLElement | null | undefined, previous?: Element | null) {
+   cancelNavigationFocus();
+   const frame = requestAnimationFrame(() => {
+     if (navigationFocusFrame.current !== frame) return;
+     navigationFocusFrame.current = null;
+     const host = area();
+     if (!isAvailableFocusTarget(host)) return;
+     const focused = host.ownerDocument.activeElement;
+     if (isAvailableFocusTarget(focused) && focused !== previous) return;
+     const target = resolve(host);
+     if (isAvailableFocusTarget(target) && host.contains(target)) target.focus();
+   });
+   navigationFocusFrame.current = frame;
+ }
  const projects=useMemo(()=>{const groups=new Map<string,Doc[]>();for(const d of documents){const id=d.revision.projectId;if(!groups.has(id))groups.set(id,[]);groups.get(id)!.push(d)}
  return [...groups].map(([id,docs])=>{const doc=docs.find(d=>d.documentId===prefs.anchors[id])??docs[0];return {id,doc,docs,title:prefs.names[id]??doc.title}});},[documents,prefs.anchors,prefs.names]);
  useEffect(()=>{const unseen=projects.filter(p=>!prefs.anchors[p.id]);if(unseen.length)P(old=>({...old,anchors:{...Object.fromEntries(unseen.map(p=>[p.id,p.doc.documentId])),...old.anchors}}))},[projects]);
@@ -111,7 +140,13 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
    window.addEventListener('beforeunload',warn);
    return()=>window.removeEventListener('beforeunload',warn);
  },[protectedWork,hasCreateDraft]);
- function go(s:string, moveFocus=true){S(s);Q('');F('all');D(false);K('');J('');if(moveFocus)requestAnimationFrame(()=>focusHeading.current?.focus())}
+ function go(s:string, moveFocus=true){
+   // Closing the native drawer can restore its own trigger before the section receives focus.
+   const previous = drawer ? drawerTrigger.current : document.activeElement;
+   S(s);Q('');F('all');D(false);K('');J('');
+   if (moveFocus) scheduleNavigationFocus(() => libraryFrame.current, () => focusHeading.current, previous);
+   else cancelNavigationFocus();
+ }
  const cannotOpen=busy || Object.values(activity).some(item=>item.busy);
  function openTarget(target:StudioTarget,buttonId?:string){
    if (cannotOpen) return;
@@ -121,10 +156,10 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
    H(old=>old[id]?old:{...old,[id]:target});
    P(old=>({...old,seen:{...old.seen,[id]:Date.now()}}));
    A(id);K('');
-   requestAnimationFrame(()=>{
-     const host=document.getElementById('studio-'+id);
-     if(host && !host.hidden && !host.contains(document.activeElement)) host.querySelector<HTMLElement>('h1')?.focus();
-   });
+   scheduleNavigationFocus(
+     () => libraryFrame.current?.ownerDocument.getElementById('studio-'+id) ?? null,
+     host => host.querySelector<HTMLElement>('h1'),
+   );
  }
  function open(doc:Doc){openTarget({locator:doc,doc,view:'editor',title:doc.title})}
  function openHistorical(event:FormEvent){
@@ -141,13 +176,11 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  function back(){
    A('');refresh();
    const source=opener.current;
-   requestAnimationFrame(()=>{
-     const origin=source && (
-       document.getElementById(source.buttonId)
-       ?? document.getElementById('resume-'+source.projectId)
-       ?? document.getElementById('open-'+source.projectId)
-     );
-     (origin??focusHeading.current)?.focus();
+   scheduleNavigationFocus(() => libraryFrame.current, host => {
+     const doc = host.ownerDocument;
+     const launchers = source ? [source.buttonId, 'resume-'+source.projectId, 'open-'+source.projectId] : [];
+     return launchers.map(id => doc.getElementById(id))
+       .find(target => isAvailableFocusTarget(target) && host.contains(target)) ?? focusHeading.current;
    });
  }
  function close(id:string){
@@ -157,8 +190,8 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  }
  function star(id:string){P(p=>({...p,stars:p.stars.includes(id)?p.stars.filter(x=>x!==id):[...p.stars,id]}));K('');menuTrigger.current?.focus()}
  useEffect(()=>{if(!menu)return;const close=(e:PointerEvent)=>{if(!(e.target as Element).closest('.lib-more'))K('')};const key=(e:KeyboardEvent)=>{if(e.key==='Escape'){K('');menuTrigger.current?.focus()}};document.addEventListener('pointerdown',close);document.addEventListener('keydown',key);return()=>{document.removeEventListener('pointerdown',close);document.removeEventListener('keydown',key)}},[menu]);
- const navItems=<>{nav.map((group,i)=><div className="lib-nav-group" key={i}>{group.map(([label,icon])=><button key={label} aria-current={section===label?'page':undefined} onClick={()=>go(label)}>
- <Glyph name={icon}/><span>{label}</span>{concepts[label]&&<small aria-label="Запланировано">план</small>}</button>)}</div>)}</>;
+ const navItems=<>{nav.map((group,i)=><ShellNavGroup key={i}>{group.map(([label,icon])=><button key={label} aria-current={section===label?'page':undefined} onClick={()=>go(label)}>
+ <Glyph name={icon}/><span>{label}</span>{concepts[label]&&<small aria-label="Запланировано">план</small>}</button>)}</ShellNavGroup>)}</>;
  useEffect(()=>{if(truncated&&sort==='pages')T('name')},[truncated,sort]);
  const when=(p:typeof projects[number])=>prefs.modified[p.id]?.revision===p.doc.revision.id?prefs.modified[p.id].date:0;
  const filtered=projects.filter(p=>(section!=='Избранное'||prefs.stars.includes(p.id))&&(section!=='Недавние'||prefs.seen[p.id])&&
@@ -197,9 +230,21 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
    go('Мои проекты', false);
  }
  const isHome=section==='Главная', isLibrary=['Все проекты','Мои проекты','Избранное','Недавние'].includes(section);
- return <><div className="lib-frame" hidden={!!active}>
- <aside className="lib-side"><div className="lib-brand"><BrandMark/>ЗАРЯ</div><nav aria-label="Рабочее пространство">{navItems}</nav></aside>
- <main className="lib-main"><header className="lib-bar"><button className="lib-menu-btn z-button" aria-label="Открыть навигацию" onClick={()=>D(true)}><Glyph name="panel"/></button><span>Workspace <b>/</b> {section}</span><div><ThemeSelect/><button className="z-button z-primary" ref={createButton} disabled={!canCreate} onClick={event=>openCreate(event.currentTarget)}><Glyph name="plus"/>Создать проект</button></div></header>
+ return <><div ref={libraryFrame} className="lib-frame" hidden={!!active}>
+ {!narrow && <ShellSidebar ref={attachDesktopRail} label="Разделы Workspace">
+   <div className="zs-shell-rail-heading lib-brand"><BrandMark />ЗАРЯ</div>
+   <ShellNavbar label="Рабочее пространство">{navItems}</ShellNavbar>
+ </ShellSidebar>}
+ <main className="lib-main">
+ <ShellHeader identity={<>
+   {narrow && <button ref={attachDrawerTrigger} type="button" className="z-button zs-shell-icon" data-menu-trigger
+     aria-label="Открыть навигацию" aria-haspopup="dialog" aria-expanded={drawer} onClick={() => D(true)}><Glyph name="panel" /></button>}
+   <ShellLocation section={section} />
+ </>} theme={<ThemeSelect />} actions={
+   <button className="z-button z-primary" ref={createButton} disabled={!canCreate} onClick={event => openCreate(event.currentTarget)}>
+     <Glyph name="plus" />Создать проект
+   </button>
+ } />
  <div className="lib-body"><h1 ref={focusHeading} tabIndex={-1}>{isHome?'С чего начнём?':section}</h1>
  {feedback}
  {Object.keys(tabs).length>0&&<section className="lib-open-studios" aria-labelledby={openStudiosTitle}>
@@ -238,8 +283,8 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  {locatorError&&<p role="alert">{locatorError}</p>}<button className="z-button" disabled={busy||!locatorText.trim()}>Открыть ревизию</button>
  </form></details>}
  <div role="status">{notice}</div></div></main>
- <Modal open={drawer} title="Навигация" onClose={()=>D(false)}><nav className="lib-mobile-nav">{navItems}</nav></Modal>
- <Modal open={dialog.startsWith('rename:')} title="Название в библиотеке" onClose={()=>M('')}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(!name.trim())return;P(p=>({...p,names:{...p.names,[dialog.slice(7)]:name.trim()}}));M('');requestAnimationFrame(()=>menuTrigger.current?.focus())}}><label>Название проекта<input maxLength={100} required value={name} onChange={e=>N(e.target.value)}/></label><p>Отображается в этой вкладке. Заголовки страниц сохраняются отдельно.</p><button className="z-button z-primary" disabled={!name.trim()}>Применить название</button></form></Modal>
+ <Modal open={narrow && drawer} title="Навигация" onClose={()=>D(false)} returnFocusRef={drawerTrigger} returnFocusFallbackRef={focusHeading}><ShellNavbar label="Рабочее пространство">{navItems}</ShellNavbar></Modal>
+ <Modal open={dialog.startsWith('rename:')} title="Название в библиотеке" onClose={()=>M('')} returnFocusRef={menuTrigger} returnFocusFallbackRef={focusHeading}><form className="lib-create" onSubmit={e=>{e.preventDefault();if(!name.trim())return;P(p=>({...p,names:{...p.names,[dialog.slice(7)]:name.trim()}}));M('')}}><label>Название проекта<input maxLength={100} required value={name} onChange={e=>N(e.target.value)}/></label><p>Отображается в этой вкладке. Заголовки страниц сохраняются отдельно.</p><button className="z-button z-primary" disabled={!name.trim()}>Применить название</button></form></Modal>
  <Modal open={(dialog==='create'||restoreCreate)&&!requiresReauth} title="Создать проект" dismissLabel="Отмена"
    onClose={cancelCreate} initialFocusRef={createInput} returnFocusRef={createReturnFocus}>
    <div className="z-modal-body">

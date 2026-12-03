@@ -3,6 +3,7 @@ import { normalizeSiteSlug, siteSlug, SITE_PAGE_LIMIT, type PersistedSite, type 
 import type { SiteShell } from '../../src/projects/site-shell.dto';
 import { SiteShellPart } from './SiteShell';
 import { ThemeSelect } from '../../src/studio/Theme';
+import { ShellHeader } from '../../src/workspace/Navigation';
 import { WebPageRenderer } from '../../src/web-page/WebPageRenderer';
 import type { EditableWebPage } from '../../src/web-page/component-page';
 import type { WebPageDocumentSummary } from '../../src/projects/web-page-repository.dto';
@@ -243,7 +244,9 @@ export function SiteStudio({ view, projectId, documents, complete, listUnavailab
 
   if (view === 'editor') return null;
   return <main className="live-site">
-    <header><h1 ref={title} tabIndex={-1}>{view === 'site' ? 'Preview сайта' : 'Структура сайта'}</h1><ThemeSelect /></header>
+    <ShellHeader identity={<h1 ref={title} tabIndex={-1}>{view === 'site' ? 'Preview сайта' : 'Структура сайта'}</h1>}
+      theme={<ThemeSelect />} />
+    <div className="live-site-body">
     {siteState === 'ready' && !listUnavailable && <p className="live-site-note">{draft ? 'Есть несохранённые изменения структуры.' : snapshot ? 'Открыта подтверждённая структура сайта.' : 'Структура по умолчанию. Сохраните её, чтобы открыть после перезапуска.'}</p>}
     <div className="live-site-actions">
       <button className="z-button" type="button" onClick={() => onView('editor')} disabled={busy}>Вернуться в Editor</button>
@@ -293,5 +296,6 @@ export function SiteStudio({ view, projectId, documents, complete, listUnavailab
           </li>;
         })}
       </ol>}
+    </div>
   </main>;
 }

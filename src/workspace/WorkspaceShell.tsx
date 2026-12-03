@@ -4,7 +4,7 @@ import type { User } from '../account';
 import { applicationHref } from '../application/navigation';
 import { useWorkspaceTheme, ThemeSelect } from '../studio/Theme';
 import { workspaceTokens } from './presentation';
-import { Sidebar, MobileNavigation, useNarrow } from './Navigation';
+import { MobileNavigation, ShellHeader, ShellLocation, ShellSidebar, Sidebar, useNarrow, useResizeFocus } from './Navigation';
 import { Modal, WorkspaceHelp, WorkspaceSettings } from './Overlays';
 import { Thread } from './ChatComposer';
 import { ProjectCreationFlow } from './ProjectCreationFlow';
@@ -34,6 +34,8 @@ export function WorkspaceShell({ initial = initialWorkspaceState, active = true,
   const opener = useRef<HTMLButtonElement>(null);
   const restorePilotFocus = useRef(false);
   const theme = useWorkspaceTheme(); const narrow = useNarrow();
+  const menuTrigger = useRef<HTMLButtonElement>(null);
+  const attachDesktopRail = useResizeFocus(narrow, menuTrigger);
   const content = useRef<HTMLDivElement>(null);
   const [modal, setModal] = useState<'settings' | 'help' | 'source' | 'technical' | 'history' | null>(null);
   const [source, setSource] = useState('');
@@ -115,15 +117,21 @@ export function WorkspaceShell({ initial = initialWorkspaceState, active = true,
     </div>;
   }
   return <div className="zarya zs-platform" data-view={pilotOpen ? 'pilot' : state.view} data-zarya-mode={theme.mode} data-zarya-scheme={theme.scheme}>
-    {!narrow && menuShown && <aside className="z-sidebar" aria-label="Разделы Workspace">{sidebar(false)}</aside>}
+    {!narrow && menuShown && <ShellSidebar ref={attachDesktopRail} label="Разделы Workspace" className="z-sidebar">{sidebar(false)}</ShellSidebar>}
     <div className="z-main">
-      <header className="z-header"><div>{(!menuShown || narrow) && <button type="button" className="z-button" data-menu-trigger aria-label="Открыть меню" aria-expanded={menuShown} onClick={narrow ? () => dispatch({ type: 'toggle-nav' }) : toggleDesktop}><Glyph name="panel" /><span className="z-sr">Меню</span></button>}<span className="zs-crumb">Workspace</span><span aria-hidden="true">/</span><strong>{section}</strong></div>
-        <ThemeSelect />{onDemoExit && <a className="zs-lab-link" href={applicationHref('laboratory')} onClick={onLaboratory} aria-label="Попробовать редактор" title="Лаборатория компонентов"><Glyph name="grid" /><span>Лаборатория</span></a>}
+      <ShellHeader className="z-header" identity={<>
+        <button ref={menuTrigger} type="button" className="z-button zs-shell-icon" data-menu-trigger
+          aria-label={!narrow && menuShown ? 'Скрыть меню' : 'Открыть меню'}
+          aria-expanded={menuShown} aria-haspopup={narrow ? 'dialog' : undefined}
+          onClick={narrow ? () => dispatch({ type: 'toggle-nav' }) : toggleDesktop}><Glyph name="panel" /></button>
+        <ShellLocation section={section} />
+      </>} theme={<ThemeSelect />} actions={<>
+        {onDemoExit && <a className="zs-lab-link" href={applicationHref('laboratory')} onClick={onLaboratory} aria-label="Попробовать редактор" title="Лаборатория компонентов"><Glyph name="grid" /><span>Лаборатория</span></a>}
         {!personalView && <button className="z-button zs-create" onClick={() => {
           if (personalProjects) showPersonal(personalProjects.project ? 'list' : 'create');
           else if (leavePilot()) dispatch({ type: 'choose-scenario', scenarioId: 'scratch' });
         }}><Glyph name="plus" />{personalProjects?.project ? 'Открыть мои проекты' : personalProjects ? 'Создать проект' : 'Новый проект'}</button>}
-      </header>
+      </>} />
       <div className={`z-content ${!personalView && state.view === 'editor' ? 'z-editor-content' : ''}`} ref={content}>
         {pilotOpen ? <PilotEditor history={pilot} dispatch={dispatchPilot} dirtyDrafts={dirtyPilotDrafts} setDrafts={setPilotDrafts} onBack={() => {
           if (leavePilot()) restorePilotFocus.current = true;
@@ -145,7 +153,7 @@ export function WorkspaceShell({ initial = initialWorkspaceState, active = true,
         </>}
       </div>
     </div>
-    <MobileNavigation open={active && narrow && state.navOpen} onClose={closeNav} content={content}>{sidebar(true)}</MobileNavigation>
+    <MobileNavigation open={active && narrow && state.navOpen} onClose={closeNav} content={content} trigger={menuTrigger}>{sidebar(true)}</MobileNavigation>
     <Modal title="Технический раздел" open={active && modal === 'technical'} onClose={() => setModal(null)}><div className="z-modal-body"><h3>Лаборатория компонентов</h3><p>Технический раздел ЗАРЯ: JSON, варианты, Renderer, Validator, Theme Editor и локальный экспериментальный холст. Он не связан с Canvas проекта и не является готовым каталогом дизайн-систем.</p><p>Проект Workspace останется в памяти при обычном переходе и возврате. Перезагрузка страницы сбрасывает mock-данные.</p><a href={applicationHref('laboratory')} onClick={event => { setModal(null); onLaboratory?.(event); }}>Открыть лабораторию компонентов</a></div></Modal>
     <Modal title="История обсуждения" open={active && modal === 'history'} onClose={() => setModal(null)}>
       <div className="z-modal-body"><p>Сообщения текущего общего чата.</p>
