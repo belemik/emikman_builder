@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { UsageLedger } from '../../server/ai/usage-ledger';
 import { WEB_PAGE_WORKSPACE_HTTP_SCOPE } from '../../server/projects/c-test-web-page-policy';
-import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Locator, type Page, type Request, type TestInfo } from '@playwright/test';
 import { provisionDevPassword } from './dev-password';
-import { HEADING_APPLY, HEADING_APPLY_PROFILE, HEADING_PROPOSAL_PROFILE, HEADING_PROPOSAL_ROUTE } from '../../src/projects/heading-proposal.dto';
+import { HEADING_APPLY, HEADING_APPLY_PROFILE, HEADING_BUDGET_PROFILE, HEADING_BUDGET_STATUS_PROFILE, HEADING_BUDGET_STATUS_ROUTE, HEADING_PROPOSAL_PROFILE, HEADING_PROPOSAL_ROUTE } from '../../src/projects/heading-proposal.dto';
 import { WEB_PAGE_COMMAND_VERSION, WEB_PAGE_WORKSPACE_COMMAND_VERSION } from '../../src/projects/web-page-repository.dto';
 
 type Info = { url: string; credentials: string; state: string; pid: number };
@@ -4769,5 +4771,601 @@ for (const authFirst of [false, true]) {
         readOnlyProofs: recoveryRequests.length, document: lost.documentId, revision: lost.revision, applied, draft,
       }, null, 2));
     } finally { await pilot.close(); }
+  });
+}
+
+async function budgetCounters(state: string, documentWrites: number, info: TestInfo, successful = 1) {
+  const usage = new DatabaseSync(join(dirname(state), 'ai-budget.sqlite'), { readOnly: true });
+  const evidenceDb = new DatabaseSync(join(dirname(state), 'ai-fake-evidence.sqlite'), { readOnly: true });
+  try {
+    const metrics = {
+      ...usage.prepare(`SELECT
+        (SELECT count(*) FROM events WHERE kind='RESERVED') AS reservations,
+        (SELECT count(*) FROM events WHERE kind='SETTLED') AS debits,
+        (SELECT cap FROM policy)-coalesce(sum(coalesce(charged,reserved)),0) AS remaining,
+        group_concat(state) AS states FROM attempts`).get(),
+      providerCalls: evidenceDb.prepare('SELECT count(*) AS n FROM usage').get()?.n,
+      documentWrites,
+    };
+    await info.attach('ai-budget-counters', { body: JSON.stringify(metrics), contentType: 'application/json' });
+    expect(metrics).toEqual({ providerCalls: successful, reservations: successful, debits: successful,
+      remaining: 10 - successful * 3, states: successful ? Array(successful).fill('SETTLED').join(',') : null, documentWrites });
+  } finally { evidenceDb.close(); usage.close(); }
+}
+
+test('AI Budget recovers a lost browser reply after restart, scoped to the original project and without writes', async ({ page, browser }, info) => {
+  const children: Instance[] = [];
+  const flags = [...safeFlags, '--ai-budget-fake'];
+  try {
+    let pilot = await start(children, flags);
+    const owner = await apiLogin(pilot);
+    const otherOwner = await apiLogin(pilot, 'foreign');
+    const payload = readFileSync(new URL('../../tests/fixtures/web-page/event.valid.json', import.meta.url), 'utf8');
+    const unrelated = await apiCommand(pilot, pilotPath + '/commands/create-web-page-project-v1', WEB_PAGE_WORKSPACE_COMMAND_VERSION,
+      owner, { dtoVersion: WEB_PAGE_WORKSPACE_COMMAND_VERSION, idempotencyKey: crypto.randomUUID(), payload });
+    expect(unrelated.status).toBe(200);
+    const unrelatedReceipt = (await unrelated.json()).result.receipt;
+    await enter(page, pilot);
+    await libraryCreate(page, 'Синтетический бюджетный проект');
+    await openLibraryProject(page, 'Синтетический бюджетный проект');
+    const revision = await page.getByTestId('pilot-revision').textContent();
+    const digest = await page.getByTestId('pilot-digest').textContent();
+    await edit(page, 'Черновик без записи');
+    const inspector = page.getByRole('complementary', { name: 'Inspector WebPage' });
+    await inspector.getByLabel(/^Заголовок/).fill('Неприменённый ввод');
+    const writes: string[] = [];
+    let proposals = 0;
+    page.on('request', request => {
+      if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes.push(request.url());
+      if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) proposals++;
+    });
+    let wireInput: Record<string, unknown> | undefined;
+    let realResponse: { pin: { projectRevision: { projectId: string }; documentId: string }; ticket: string } | undefined;
+    await page.route('**/proposals/hero-heading-v1', async route => {
+      wireInput = route.request().postDataJSON();
+      const completed = await route.fetch();
+      expect(completed.status()).toBe(200);
+      realResponse = (await completed.json()).result;
+      await route.abort('failed');
+    }, { times: 1 });
+
+    const button = page.getByRole('button', { name: 'AI Chat', exact: true });
+    const chat = page.getByRole('dialog', { name: 'AI Chat' });
+    const submit = chat.getByRole('button', { name: 'Получить предложение' });
+    await button.press('Enter');
+    await expect(chat.getByLabel('Запрос')).toBeFocused();
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect(chat.getByRole('status')).toContainText('Исход запроса уточняется');
+    await expect(submit).toHaveAttribute('aria-disabled', 'true');
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toHaveCount(0);
+    expect(proposals).toBe(1);
+    expect(realResponse?.ticket).toBeTruthy();
+    expect(wireInput?.profile).toBe(HEADING_BUDGET_PROFILE);
+    const operationId = wireInput?.operationId;
+    const projectId = realResponse!.pin.projectRevision.projectId;
+    const lookup = (handle: string, project: string, confirmUnregistered?: true) =>
+      apiCommand(pilot, HEADING_BUDGET_STATUS_ROUTE, HEADING_BUDGET_STATUS_PROFILE,
+        handle, { profile: HEADING_BUDGET_STATUS_PROFILE, projectId: project, operationId, confirmUnregistered });
+
+    const read = await lookup(owner, projectId);
+    expect(read.status).toBe(200);
+    expect((await read.json()).result).toEqual({ state: 'SETTLED', units: 3 });
+    expect((await lookup(otherOwner, projectId)).status).toBe(403);
+    expect((await lookup(otherOwner, projectId, true)).status).toBe(403);
+    const revoked = await apiLogin(pilot);
+    expect((await fetch(pilot.info.url + pilotPath + '/session/logout', {
+      method: 'POST', headers: { Origin: pilot.info.url, Authorization: 'Bearer ' + revoked },
+    })).status).toBe(200);
+    expect((await lookup(revoked, projectId)).status).toBe(401);
+    expect((await lookup(revoked, projectId, true)).status).toBe(401);
+    const unrelatedRead = await lookup(owner, unrelatedReceipt.revision.projectId);
+    expect(unrelatedRead.status).toBe(200);
+    expect((await unrelatedRead.json()).result).toEqual({ state: 'NONE' });
+    const unrelatedCheck = await lookup(owner, unrelatedReceipt.revision.projectId, true);
+    expect(unrelatedCheck.status).toBe(200);
+    expect((await unrelatedCheck.json()).result).toEqual({ state: 'NONE' });
+    expect((await apiCommand(pilot, HEADING_PROPOSAL_ROUTE, HEADING_PROPOSAL_PROFILE, owner, {
+      ...wireInput, profile: HEADING_PROPOSAL_PROFILE,
+    })).status).toBe(422);
+    const repeated = await apiCommand(pilot, HEADING_PROPOSAL_ROUTE, HEADING_BUDGET_PROFILE, owner, wireInput);
+    expect(repeated.status).toBe(503);
+    expect((await repeated.json()).result).toEqual({ kind: 'rejected', code: 'AI_STATUS_REQUIRED' });
+
+    const statusButton = chat.getByRole('button', { name: 'Проверить статус' });
+    await statusButton.press('Enter');
+    await expect(chat.getByRole('status')).toContainText('Расход подтверждён. Текст предложения недоступен.');
+    await expect(chat.getByLabel('Запрос')).toBeFocused();
+    await expect(chat.getByRole('button', { name: /Принять предложение|Применить и сохранить/ })).toHaveCount(0);
+    await evidence(page, info, 'ai-budget-confirmed-unavailable');
+    await page.keyboard.press('Escape');
+    await expect(button).toBeFocused();
+    await expect(inspector.getByLabel(/^Заголовок/)).toHaveValue('Неприменённый ввод');
+    await expect(page.getByTestId('pilot-revision')).toHaveText(revision!);
+    await expect(page.getByTestId('pilot-digest')).toHaveText(digest!);
+    expect(writes).toHaveLength(0);
+
+    const state = pilot.info.state;
+    await pilot.close();
+    pilot = await start(children, [...flags, '--resume', state]);
+    const fresh = await browser.newPage();
+    try {
+      fresh.on('request', request => {
+        if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) proposals++;
+        if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes.push(request.url());
+      });
+      await enter(fresh, pilot);
+      await openLibraryProject(fresh, 'Синтетический бюджетный проект');
+      await expect(fresh.getByTestId('pilot-revision')).toHaveText(revision!);
+      await expect(fresh.getByTestId('pilot-digest')).toHaveText(digest!);
+      await fresh.getByRole('button', { name: 'AI Chat', exact: true }).click();
+      const restored = fresh.getByRole('dialog', { name: 'AI Chat' });
+      await expect(restored.getByRole('status')).toContainText('Расход подтверждён. Текст предложения недоступен.');
+      await expect(restored.getByRole('region', { name: 'Предложение' })).toHaveCount(0);
+      expect(proposals).toBe(1);
+      expect(writes).toHaveLength(0);
+      await budgetCounters(state, writes.length, info);
+    } finally { await fresh.close(); }
+  } finally { await cleanup(children); }
+});
+
+test('AI Budget Safe Apply preserves both project drafts and writes only on explicit approval', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const pilot = await start(children, [...adoptionFlags, '--safe-apply', '--ai-budget-fake']);
+    await enter(page, pilot);
+    await createAdopted(page, 'Проект A для проверки бюджета');
+    await createAdopted(page, 'Проект B для проверки бюджета');
+    await openAdopted(page, 'Проект A для проверки бюджета').click();
+    const studio = visibleStudio(page);
+    await edit(page, 'Черновик A');
+    await studio.getByRole('button', { name: 'К Workspace' }).click();
+    await openAdopted(page, 'Проект B для проверки бюджета').click();
+    await edit(page, 'Проект B для проверки бюджета', 'Несохранённое описание B');
+    const before = await studio.getByTestId('pilot-revision').textContent();
+    let writes = 0;
+    page.on('request', request => {
+      if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+    });
+    await studio.getByRole('button', { name: 'AI Chat', exact: true }).click();
+    const chat = page.getByRole('dialog', { name: 'AI Chat' });
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    await chat.getByRole('button', { name: 'Получить предложение' }).click();
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(before!);
+    expect(writes).toBe(0);
+    await chat.getByRole('button', { name: 'Принять предложение' }).click();
+    expect(writes).toBe(0);
+    await chat.getByRole('button', { name: 'Применить и сохранить' }).click();
+    await expect(studio.getByTestId('storage-status')).toContainText('Заголовок AI сохранён. Остальные правки остались в этой вкладке.');
+    await expect(studio.getByTestId('pilot-revision')).not.toHaveText(before!);
+    await expect(studio.getByRole('complementary', { name: 'Inspector WebPage' }).getByLabel(/^Основной текст/))
+      .toHaveValue('Несохранённое описание B');
+    await studio.getByRole('button', { name: 'К Workspace' }).click();
+    await openAdopted(page, 'Проект A для проверки бюджета').click();
+    await expect(studio.getByRole('complementary', { name: 'Inspector WebPage' }).getByLabel(/^Заголовок/))
+      .toHaveValue('Черновик A');
+    expect(writes).toBe(1);
+    await budgetCounters(pilot.info.state, writes, info);
+  } finally { await cleanup(children); }
+});
+
+test('AI Budget fast Enter repeat preserves the original intent and displays the server quote and charge', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const pilot = await start(children, [...safeFlags, '--ai-budget-fake']);
+    await enter(page, pilot);
+    await libraryCreate(page, 'Синтетическая проверка Enter');
+    await openLibraryProject(page, 'Синтетическая проверка Enter');
+    const requests: Request[] = [];
+    let writes = 0;
+    page.on('request', request => {
+      if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) requests.push(request);
+      if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+    });
+    await page.getByRole('button', { name: 'AI Chat', exact: true }).press('Enter');
+    const chat = page.getByRole('dialog', { name: 'AI Chat' });
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    const submit = chat.getByRole('button', { name: 'Получить предложение' });
+    await expect(submit).toBeEnabled();
+    await submit.focus();
+    await page.evaluate(() => {
+      const times: number[] = [];
+      const proposalsBeforeKey: boolean[] = [];
+      window.addEventListener('keydown', event => {
+        if (event.key !== 'Enter') return;
+        times.push(event.timeStamp);
+        proposalsBeforeKey.push(Boolean(document.querySelector('[aria-label="Предложение"]')));
+      });
+      Object.assign(window, { budgetFixtureKeys: { times, proposalsBeforeKey } });
+    });
+    const before = await chat.innerText();
+    await page.keyboard.press('Enter');
+    await Promise.all([page.waitForTimeout(220), expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible()]);
+    await page.keyboard.press('Enter');
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+    const observed = await page.evaluate(() => (window as Window & {
+      budgetFixtureKeys?: { times: number[]; proposalsBeforeKey: boolean[] };
+    }).budgetFixtureKeys ?? { times: [], proposalsBeforeKey: [] });
+    const keys = observed.times;
+    const firstWasVisible = observed.proposalsBeforeKey[1];
+    const after = await chat.innerText();
+    await info.attach('keyboard-and-budget', { body: JSON.stringify({
+      intervalMs: keys[1] - keys[0], firstWasVisible, requests: requests.length,
+      distinctIds: new Set(requests.map(request => request.postDataJSON().operationId)).size, writes, before, after,
+    }), contentType: 'application/json' });
+    await evidence(page, info, 'ai-budget-fast-enter');
+    await budgetCounters(pilot.info.state, writes, info);
+    expect(firstWasVisible).toBe(true);
+    expect(keys[1] - keys[0]).toBeGreaterThanOrEqual(220);
+    expect(requests).toHaveLength(1);
+    expect(writes).toBe(0);
+    expect(before).toContain('Необходимый резерв: 6 тест. ед.');
+    expect(after).toContain('Списано: 3 тест. ед.');
+    expect(after).toContain('Версия страницы прежняя.');
+    await expect(submit).toBeFocused();
+    await expect(submit).toHaveAttribute('aria-disabled', 'true');
+
+    // Repeat the same submit even without native button activation.
+    await submit.evaluate(element => (element as HTMLButtonElement).form!.requestSubmit());
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+    expect(requests).toHaveLength(1);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'AI Chat', exact: true }).press('Enter');
+    await expect(chat.getByRole('status')).toContainText('Расход подтверждён. Текст предложения недоступен.');
+    await expect(submit).toBeDisabled();
+    expect(requests).toHaveLength(1);
+    const prepare = chat.getByRole('button', { name: 'Подготовить новый запрос' });
+    await prepare.press('Enter');
+    await expect(chat.getByLabel('Запрос')).toBeFocused();
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toHaveCount(0);
+    expect(requests).toHaveLength(1);
+    // Reopening the dialog clears its draft prompt. Preparing the intent still sends nothing.
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    expect(requests).toHaveLength(1);
+    await submit.click();
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+    await expect(chat).toContainText('Резерв сейчас недоступен.');
+    expect(requests).toHaveLength(2);
+    expect(new Set(requests.map(request => request.postDataJSON().operationId)).size).toBe(2);
+    expect(writes).toBe(0);
+    await budgetCounters(pilot.info.state, writes, info, 2);
+  } finally { await cleanup(children); }
+});
+
+test('AI Budget slow result, keyboard auto-repeat and actual double-click never reissue the same intent', async ({ page }, info) => {
+  const children: Instance[] = [];
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const pilot = await start(children, [...safeFlags, '--ai-budget-fake']);
+    await enter(page, pilot);
+    await libraryCreate(page, 'Синтетическая проверка жестов');
+    await openLibraryProject(page, 'Синтетическая проверка жестов');
+    const requests: Request[] = [];
+    let writes = 0;
+    page.on('request', request => {
+      if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) requests.push(request);
+      if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+    });
+    let accepted!: () => void;
+    const arrived = new Promise<void>(resolve => { accepted = resolve; });
+    await page.route('**/proposals/hero-heading-v1', async route => {
+      const completed = await route.fetch({ maxRetries: 0 });
+      expect(completed.status()).toBe(200);
+      accepted();
+      await barrier;
+      await route.fulfill({ response: completed });
+    }, { times: 1 });
+    await page.getByRole('button', { name: 'AI Chat', exact: true }).press('Enter');
+    const chat = page.getByRole('dialog', { name: 'AI Chat' });
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    const submit = chat.getByRole('button', { name: 'Получить предложение' });
+    await expect(submit).toBeEnabled();
+    await submit.focus();
+    await page.evaluate(() => {
+      const repeated: boolean[] = [];
+      document.addEventListener('keydown', event => { if (event.key === 'Enter') repeated.push(event.repeat); });
+      Object.assign(window, { budgetFixtureRepeatedKeys: repeated });
+    });
+    const bounds = (await submit.boundingBox())!;
+    const doubleClick = () => page.mouse.dblclick(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2, { delay: 35 });
+    await page.keyboard.down('Enter');
+    await arrived;
+    await expect(chat.getByRole('status')).toContainText('резервируем до 6 тест. ед.');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    expect(requests).toHaveLength(1);
+    await doubleClick();
+    expect(requests).toHaveLength(1);
+    release();
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+    // The disabled submit remains at the same target after the result.
+    await doubleClick();
+    expect(requests).toHaveLength(1);
+    await submit.focus();
+    await page.keyboard.press('Space');
+    expect(requests).toHaveLength(1);
+    await page.keyboard.down('Enter');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    await expect(submit).toHaveAttribute('aria-disabled', 'true');
+    const repeats = await page.evaluate(() => (window as Window & { budgetFixtureRepeatedKeys?: boolean[] }).budgetFixtureRepeatedKeys ?? []);
+    expect(repeats.filter(Boolean)).toHaveLength(2);
+    await expect(chat.getByRole('region', { name: 'Предложение' })).toHaveCount(1);
+    expect(requests).toHaveLength(1);
+    expect(writes).toBe(0);
+    await budgetCounters(pilot.info.state, writes, info);
+  } finally { release(); await cleanup(children); }
+});
+
+test('AI Budget status shows a scoped held reserve and a verified no-charge release without dispatch or writes', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const pilot = await start(children, [...safeFlags, '--ai-budget-fake']);
+    await enter(page, pilot);
+    const creating = page.waitForResponse(response => response.url().endsWith('/commands/create-web-page-project-v1') && response.ok());
+    await libraryCreate(page, 'Синтетический резерв');
+    const created = (await (await creating).json()).result.receipt;
+    await openLibraryProject(page, 'Синтетический резерв');
+    const operationId = crypto.randomUUID();
+    const state = JSON.parse(readFileSync(pilot.info.state, 'utf8'));
+    const ledgerFile = new DatabaseSync(join(dirname(pilot.info.state), 'ai-budget.sqlite'), { readOnly: true });
+    const policy = ledgerFile.prepare('SELECT cap,reserve FROM policy').get() as { cap: number; reserve: number };
+    ledgerFile.close();
+    const ledger = new UsageLedger(dirname(pilot.info.state), { ...policy, id: state.aiBudget }, false);
+    try {
+      // The fixture creates a trusted local outcome without calling any provider.
+      const admission = ledger.reserve({ account: 'a'.repeat(32), projectId: created.revision.projectId,
+        operationId, digest: created.document.sha256 });
+      if (admission.kind !== 'admitted') throw Error('Expected fixture admission');
+      expect(ledger.claim(admission.attempt)).toBe(true);
+      ledger.unknown(admission.attempt);
+      let proposals = 0, writes = 0;
+      page.on('request', request => {
+        if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) proposals++;
+        if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+      });
+      const open = page.getByRole('button', { name: 'AI Chat', exact: true });
+      const chat = page.getByRole('dialog', { name: 'AI Chat' });
+      await open.press('Enter');
+      await expect(chat.getByRole('status')).toContainText('Удерживается резерв: 6 тест. ед.');
+      await expect(chat).toContainText('Доступность уточняется.');
+      const submit = chat.getByRole('button', { name: 'Получить предложение' });
+      await expect(submit).toBeDisabled();
+      expect(ledger.settle(admission.attempt, { ...admission.attempt, units: 0 })).toBe(true);
+      await chat.getByRole('button', { name: 'Проверить статус' }).press('Enter');
+      await expect(chat.getByRole('status')).toContainText('Подтверждено отсутствие расхода. Резерв освобождён.');
+      await expect(chat).toContainText('Резерв доступен.');
+      await expect(chat.getByLabel('Запрос')).toBeFocused();
+      await expect(chat.getByRole('region', { name: 'Предложение' })).toHaveCount(0);
+      await expect(chat.getByRole('button', { name: 'Подготовить новый запрос' })).toBeVisible();
+      await expect(page.getByTestId('pilot-revision')).toHaveText(created.document.revisionId);
+      expect(proposals).toBe(0);
+      expect(writes).toBe(0);
+      await evidence(page, info, 'ai-budget-zero-charge');
+    } finally { ledger.close(); }
+  } finally { await cleanup(children); }
+});
+
+for (const width of [1440, 390, 320]) {
+  for (const [theme, mode] of [['Светлая', 'light'], ['Тёмная', 'dark'], ['Системная', 'system']] as const) {
+    test(`AI Budget quote, result and visible focus at ${width}px in ${mode}`, async ({ page }, info) => {
+      const children: Instance[] = [];
+      try {
+        await page.setViewportSize({ width, height: 900 });
+        await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+        const pilot = await start(children, [...adoptionFlags, '--safe-apply', '--ai-budget-fake']);
+        await enter(page, pilot);
+        await libraryMain(page).getByRole('combobox', { name: 'Тема оболочки' }).selectOption({ label: theme });
+        const project = 'Синтетический проект темы';
+        await createAdopted(page, project);
+        await openAdopted(page, project).click();
+        const open = visibleStudio(page).getByRole('button', { name: 'AI Chat', exact: true });
+        await open.press('Enter');
+        const chat = page.getByRole('dialog', { name: 'AI Chat' });
+        const prompt = chat.getByLabel('Запрос');
+        await expect(prompt).toBeFocused();
+        await expect(prompt).toHaveAccessibleDescription(/Необходимый резерв: 6 тест. ед./);
+        await page.keyboard.press('Tab');
+        const focus = await createFocusSnapshot(page);
+        expect(focus.visible).toBe(true);
+        expect(parseFloat(focus.outlineWidth ?? '')).toBeGreaterThan(0);
+        await expect(chat.getByRole('button', { name: 'Использовать пример' })).toBeFocused();
+        await page.keyboard.press('Enter');
+        const submit = chat.getByRole('button', { name: 'Получить предложение' });
+        await submit.press('Enter');
+        await expect(chat.getByRole('status')).toContainText('Списано: 3 тест. ед.');
+        const layout = await chat.evaluate(dialog => ({
+          viewport: document.documentElement.clientWidth, page: document.documentElement.scrollWidth,
+          dialog: dialog.clientWidth, content: dialog.scrollWidth,
+        }));
+        expect(layout.page).toBeLessThanOrEqual(layout.viewport);
+        expect(layout.content).toBeLessThanOrEqual(layout.dialog);
+        await evidence(page, info, `ai-budget-${width}-${mode}`);
+        await page.keyboard.press('Escape');
+        await expect(open).toBeFocused();
+      } finally { await cleanup(children); }
+    });
+  }
+}
+
+test('AI Budget withholds stale availability after a lost second reply until verified status', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const pilot = await start(children, [...safeFlags, '--ai-budget-fake']);
+    await enter(page, pilot);
+    const project = 'Синтетическая проверка доступности резерва';
+    await libraryCreate(page, project);
+    await openLibraryProject(page, project);
+    const revision = await page.getByTestId('pilot-revision').textContent();
+    let proposals = 0, writes = 0, statusRequests = 0;
+    page.on('request', request => {
+      if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) proposals++;
+      if (request.url().endsWith(HEADING_BUDGET_STATUS_ROUTE)) statusRequests++;
+      if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+    });
+    await page.getByRole('button', { name: 'AI Chat', exact: true }).click();
+    const chat = page.getByRole('dialog', { name: 'AI Chat' });
+    const submit = chat.getByRole('button', { name: 'Получить предложение' });
+    await chat.getByRole('button', { name: 'Использовать пример' }).click();
+    await submit.click();
+    await expect(chat.getByRole('status')).toContainText('Списано: 3 тест. ед.');
+    await expect(chat.getByText('Необходимый резерв: 6 тест. ед. Резерв доступен.', { exact: true })).toBeVisible();
+    const ledger = new DatabaseSync(join(dirname(pilot.info.state), 'ai-budget.sqlite'), { readOnly: true });
+    try {
+      const pool = ledger.prepare(`SELECT cap, cap-(SELECT sum(coalesce(charged,reserved)) FROM attempts) AS remaining
+        FROM policy`).get();
+      expect(pool).toEqual({ cap: 10, remaining: 7 });
+      await info.attach('shared-pool-direct-ledger-read', { body: JSON.stringify(pool), contentType: 'application/json' });
+    } finally { ledger.close(); }
+    await chat.getByRole('button', { name: 'Подготовить новый запрос' }).click();
+    let lostBudget: unknown;
+    await page.route('**/proposals/hero-heading-v1', async route => {
+      const completed = await route.fetch({ maxRetries: 0 });
+      expect(completed.status()).toBe(200);
+      lostBudget = (await completed.json()).budget;
+      await route.abort('failed');
+    }, { times: 1 });
+    await submit.click();
+    await expect(chat.getByRole('status')).toContainText('Исход запроса уточняется');
+    expect(lostBudget).toEqual({
+      status: { state: 'SETTLED', units: 3 },
+      quote: { reserveUnits: 6, reserveAvailable: false, heldUnits: 0 },
+    });
+    const beforeReconciliation = await chat.innerText();
+    await info.attach('availability-before-reconciliation', {
+      contentType: 'application/json',
+      body: JSON.stringify({ ui: beforeReconciliation, committedBudget: lostBudget, proposals, statusRequests, writes }),
+    });
+    await evidence(page, info, 'ai-budget-lost-second-reply');
+    await budgetCounters(pilot.info.state, writes, info, 2);
+    expect(beforeReconciliation).toContain('Доступность уточняется.');
+    expect(beforeReconciliation).not.toContain('Резерв доступен.');
+    expect(beforeReconciliation).not.toContain('Резерв сейчас недоступен.');
+    await expect(submit).toHaveAttribute('aria-disabled', 'true');
+
+    // A temporary read error supplies no fresh availability.
+    await page.route('**/proposals/hero-heading-status-v1', route => route.fulfill({ status: 503 }), { times: 1 });
+    const statusButton = chat.getByRole('button', { name: 'Проверить статус' });
+    await statusButton.press('Enter');
+    await expect(chat.getByRole('status')).toContainText('Статус сейчас недоступен.');
+    await expect(chat).toContainText('Доступность уточняется.');
+    expect(proposals).toBe(2);
+
+    await statusButton.press('Enter');
+    await expect(chat.getByRole('status')).toContainText('Списано: 3 тест. ед.');
+    await expect(chat.getByText('Необходимый резерв: 6 тест. ед. Резерв сейчас недоступен.', { exact: true })).toBeVisible();
+    await expect(chat).not.toContainText('Доступность уточняется.');
+    await expect(chat.getByLabel('Запрос')).toBeFocused();
+    expect(statusRequests).toBe(3);
+    expect(proposals).toBe(2);
+    expect(writes).toBe(0);
+    await expect(page.getByTestId('pilot-revision')).toHaveText(revision!);
+    await budgetCounters(pilot.info.state, writes, info, 2);
+    await evidence(page, info, 'ai-budget-second-reply-reconciled');
+  } finally { await cleanup(children); }
+});
+
+for (const loseProof of [false, true]) {
+  test(`AI Budget explicitly reconciles pre-reserve SQLite contention ${loseProof ? 'after losing the refusal proof and restart' : 'without restart'}`, async ({ page }, info) => {
+    const children: Instance[] = [];
+    const flags = [...safeFlags, '--ai-budget-fake'];
+    try {
+      let pilot = await start(children, flags);
+      await enter(page, pilot);
+      const project = 'Синтетическая проверка отказа до резерва';
+      await libraryCreate(page, project);
+      await openLibraryProject(page, project);
+      const revision = await page.getByTestId('pilot-revision').textContent();
+      const digest = await page.getByTestId('pilot-digest').textContent();
+      const operations: string[] = [];
+      let writes = 0;
+      page.on('request', request => {
+        if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) operations.push(request.postDataJSON().operationId);
+        if (/\/commands\/(?:apply|save|create|add|write|update)-/.test(request.url())) writes++;
+      });
+      const opener = page.getByRole('button', { name: 'AI Chat', exact: true });
+      const chat = page.getByRole('dialog', { name: 'AI Chat' });
+      const submit = chat.getByRole('button', { name: 'Получить предложение' });
+      const check = chat.getByRole('button', { name: 'Проверить статус' });
+      const prepare = chat.getByRole('button', { name: 'Подготовить новый запрос' });
+      await opener.press('Enter');
+      await expect(chat).toContainText('Резерв доступен.');
+      await chat.getByRole('button', { name: 'Использовать пример' }).press('Enter');
+      const lock = new DatabaseSync(join(dirname(pilot.info.state), 'ai-budget.sqlite'));
+      try {
+        lock.exec('BEGIN IMMEDIATE');
+        const [response] = await Promise.all([
+          page.waitForResponse(item => item.url().endsWith(HEADING_PROPOSAL_ROUTE)),
+          submit.press('Enter'),
+        ]);
+        expect(response.status()).toBe(503);
+        expect((await response.json()).result).toEqual({ kind: 'rejected', code: 'AI_BUDGET_UNAVAILABLE' });
+        await expect(chat.getByRole('status')).toContainText('Исход запроса уточняется');
+        expect(operations).toHaveLength(1);
+        expect(writes).toBe(0);
+        await budgetCounters(pilot.info.state, writes, info, 0);
+      } finally { lock.close(); }
+
+      await page.keyboard.press('Escape');
+      await expect(opener).toBeFocused();
+      await opener.press('Enter');
+      await expect(chat.getByRole('status')).toContainText('Исход запроса уточняется');
+      await expect(prepare).toHaveCount(0);
+      if (loseProof) {
+        let response: unknown;
+        await page.route('**/proposals/hero-heading-status-v1', async route => {
+          const proof = await route.fetch({ maxRetries: 0 });
+          response = await proof.json();
+          await route.abort();
+        }, { times: 1 });
+        await check.press('Enter');
+        await expect(chat.getByRole('status')).toContainText('Статус сейчас недоступен');
+        expect(response).toMatchObject({ result: { state: 'NOT_ADMITTED' } });
+        expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('zarya-pilot-ai-attempt:'))
+          .map(key => sessionStorage.getItem(key)))).toEqual([operations[0]]);
+        await expect(prepare).toHaveCount(0);
+        expect(operations).toHaveLength(1);
+        expect(writes).toBe(0);
+        await budgetCounters(pilot.info.state, writes, info, 0);
+        const old = pilot.info;
+        await pilot.close();
+        pilot = await start(children, [...flags, '--resume', old.state, '--port', new URL(old.url).port]);
+        await enter(page, pilot);
+        await openLibraryProject(page, project);
+        await opener.press('Enter');
+      } else {
+        const [status] = await Promise.all([
+          page.waitForResponse(item => item.url().endsWith(HEADING_BUDGET_STATUS_ROUTE)),
+          check.press('Enter'),
+        ]);
+        const result = await status.json();
+        await info.attach('reconciliation-response', { body: JSON.stringify(result), contentType: 'application/json' });
+        expect(result.result).toEqual({ state: 'NOT_ADMITTED' });
+        expect(result.budget).toEqual({ status: { state: 'NOT_ADMITTED' },
+          quote: { reserveUnits: 6, reserveAvailable: true, heldUnits: 0 } });
+      }
+      await expect(chat.getByRole('status')).toContainText('Запрос не был зарегистрирован');
+      expect(operations).toHaveLength(1);
+      expect(writes).toBe(0);
+      await budgetCounters(pilot.info.state, writes, info, 0);
+      if (!loseProof) await expect(chat.getByLabel('Запрос')).toBeFocused();
+      await prepare.press('Enter');
+      await expect(chat.getByLabel('Запрос')).toBeFocused();
+      await chat.getByRole('button', { name: 'Использовать пример' }).press('Enter');
+      await expect(chat).toContainText('Резерв доступен.');
+      expect(operations).toHaveLength(1);
+      await submit.press('Enter');
+      await expect(chat.getByRole('region', { name: 'Предложение' })).toBeVisible();
+      await expect(chat).toContainText('Списано: 3 тест. ед.');
+      expect(operations).toHaveLength(2);
+      expect(operations[1]).not.toBe(operations[0]);
+      expect(writes).toBe(0);
+      await expect(page.getByTestId('pilot-revision')).toHaveText(revision!);
+      await expect(page.getByTestId('pilot-digest')).toHaveText(digest!);
+      await budgetCounters(pilot.info.state, writes, info);
+    } finally { await cleanup(children); }
   });
 }
