@@ -38,8 +38,17 @@ for (const width of [1440, 1280, 768, 390, 320]) {
     const mode = page.getByLabel('Тема оболочки', { exact: true });
     const fit = async () => {
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-      for (const rect of await page.locator('.z-header, .ze-toolbar, .zs-home, .ze-stagebar, .zs-board-grid, dialog[open]').evaluateAll(nodes =>
-        nodes.filter(n => n.getClientRects().length).map(n => [n.scrollWidth, n.clientWidth]))) expect(rect[0]).toBeLessThanOrEqual(rect[1] + 1);
+      const surfaces = page.locator(
+        '.z-header, .ze-toolbar, .zs-home, .ze-stagebar, .zs-board-grid, dialog[open], ' +
+        '.zs-board-shell-samples > summary, .zs-board-shell-samples .zs-board-grid > section',
+      );
+      const rendered = await surfaces.evaluateAll(nodes => nodes
+        .filter(node => node.getClientRects().length && node.checkVisibility({ visibilityProperty: true }) &&
+          !node.matches('details:not([open]) > :not(summary), details:not([open]) > :not(summary) *'))
+        .map(node => ({ surface: node.className || node.tagName, scroll: node.scrollWidth, client: node.clientWidth })));
+      for (const { surface, scroll, client } of rendered) {
+        expect(scroll, `Horizontal overflow in ${surface}`).toBeLessThanOrEqual(client + 1);
+      }
     };
     for (const theme of ['light', 'dark'] as const) {
       const palette = palettes[theme];
@@ -97,23 +106,53 @@ for (const width of [1440, 1280, 768, 390, 320]) {
       expect(await canvas.evaluate(el => el.clientWidth)).toBe(1240);
       await page.getByRole('button', { name: 'К Workspace' }).click();
       await page.getByRole('button', { name: 'Открыть компонентную доску ZARYA DS' }).click();
-      const board = page.locator('.zs-board');
+      const board = page.getByRole('region', { name: 'Компонентная доска ZARYA DS' });
+      const samples = board.locator('.zs-board-shell-samples');
+      const summary = samples.locator(':scope > summary');
+      const grid = samples.locator(':scope > .zs-board-grid');
+      const controls = grid.locator('section').first();
+      const name = samples.getByRole('textbox', { name: 'Название', exact: true });
+      const device = samples.getByRole('combobox', { name: 'Устройство', exact: true });
+      const dialogButton = samples.getByRole('button', { name: 'Открыть диалог', exact: true });
+      await expect(samples).toHaveJSProperty('open', false);
+      await expect(summary).toBeVisible();
+      await expect(name).toHaveCount(0);
+      await expect(device).toHaveCount(0);
+      await expect(dialogButton).toHaveCount(0);
       await fit();
-      await expect(board.locator('.zs-board-grid section').first()).toHaveCSS('background-color', palette.panel);
+      await expect(board.locator('.zs-board-results .zs-board-grid section').first()).toHaveCSS('background-color', palette.panel);
       await page.screenshot({ path: info.outputPath(`board-${theme}.png`) });
-      await board.getByRole('button', { name: 'Компоненты', exact: true }).click();
-      const dialogButton = board.getByRole('button', { name: 'Открыть диалог' });
+      await board.getByRole('combobox', { name: 'Категория', exact: true }).selectOption('Компоненты');
+      await summary.press('Enter');
+      await expect(samples).toHaveJSProperty('open', true);
+      await expect(summary).toBeFocused();
+      await expect(grid).toBeVisible();
+      await expect(grid.locator('section')).toHaveCount(3);
+      await fit();
+      await page.keyboard.press('Tab');
+      await expect(name).toBeFocused();
+      await page.keyboard.press('Tab');
+      await expect(device).toBeFocused();
+      await device.selectOption('Mobile');
+      await expect(device).toHaveValue('Mobile');
+      await page.keyboard.press('Tab');
+      await expect(dialogButton).toBeFocused();
       await dialogButton.hover();
       expect(await contrast(dialogButton, dialogButton)).toBeGreaterThanOrEqual(4.5);
       await dialogButton.press('Enter');
       const dialog = page.getByRole('dialog', { name: 'Пример диалога' });
       await expect(dialog).toHaveCSS('background-color', palette.panel);
+      await fit();
       await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
       await expect(dialogButton).toBeFocused();
-      expect(await contrast(dialogButton, board.locator('section').first(), 'outline-color')).toBeGreaterThanOrEqual(3);
-      await board.getByRole('button', { name: 'Состояния' }).click();
-      await board.getByLabel('Образец').selectOption('Черновик');
-      expect(await contrast(board.getByRole('status'), board.locator('section').first())).toBeGreaterThanOrEqual(4.5);
+      expect(await contrast(dialogButton, controls, 'outline-color')).toBeGreaterThanOrEqual(3);
+      const panel = grid.locator('section').filter({ has: page.getByRole('combobox', { name: 'Образец', exact: true }) });
+      await panel.getByRole('combobox', { name: 'Образец', exact: true }).selectOption('Черновик');
+      const status = panel.getByRole('status').filter({ hasText: /^Черновик$/ });
+      await expect(status).toBeVisible();
+      expect(await contrast(status, panel)).toBeGreaterThanOrEqual(4.5);
+      await fit();
       if (compact) await page.getByRole('button', { name: 'Открыть меню' }).click();
       await page.getByRole('button', { name: 'Главная', exact: true }).click();
     }
