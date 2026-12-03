@@ -2942,6 +2942,128 @@ test('Protected Studio restores focus from closed mobile Layers to the editor on
   } finally { await cleanup(children); }
 });
 
+test('Protected Studio restores the open Layers dialog to its own heading with two Studios mounted', async ({ page }, info) => {
+  const children: Instance[] = [];
+  try {
+    const server = await start(children, [...adoptionFlags, '--safe-apply', '--ai-budget-fake']);
+    await enter(page, server);
+    const first = 'Студия A — фокус';
+    const second = 'Студия B — фокус';
+    await createAdopted(page, first);
+    await createAdopted(page, second);
+    await openAdopted(page, first).press('Enter');
+    const view = visibleStudio(page);
+    await expect(view.getByRole('heading', { name: first, level: 1 })).toBeVisible();
+    await view.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    const openSecond = openAdopted(page, second);
+    await expect(openSecond).toBeEnabled();
+    await openSecond.press('Enter');
+    const heading = view.getByRole('heading', { name: second, level: 1 });
+    await expect(heading).toBeVisible();
+    await view.getByText('Подтверждённая ревизия', { exact: true }).click();
+    const locator = view.getByLabel('Ссылка на ревизию');
+    const pin = await locator.inputValue();
+    const revision = await view.getByTestId('pilot-revision').textContent();
+    const digest = await view.getByTestId('pilot-digest').textContent();
+    let writes = 0;
+    let proposals = 0;
+    page.on('request', request => {
+      if (/\/commands\/(apply|create|add|save)-/.test(request.url())) writes++;
+      if (request.url().endsWith(HEADING_PROPOSAL_ROUTE)) proposals++;
+    });
+    await expect(page.locator('[data-library-session]')).toHaveCount(2);
+    await expect(page.locator('[data-library-session][hidden][inert] .ze-identity h1')).toHaveText(first);
+    const layers = view.getByRole('button', { name: 'Слои', exact: true });
+    const inspector = view.getByRole('button', { name: 'Inspector', exact: true });
+    const dialog = view.getByRole('dialog', { name: 'Слои' });
+    for (const [mobile, desktop] of [[390, 1024], [800, 801], [799, 1024]]) {
+      await page.setViewportSize({ width: mobile, height: 900 });
+      await layers.press('Enter');
+      await expect(dialog.getByRole('button', { name: 'На холст' })).toBeFocused();
+      await page.setViewportSize({ width: desktop, height: 900 });
+      await expect(dialog).not.toBeVisible();
+      await expect(heading, `Active after resize: ${await page.evaluate(() => document.activeElement?.tagName)}`).toBeFocused();
+      await page.keyboard.press('Tab');
+      await expect(view.getByRole('button', { name: 'Desktop', exact: true })).toBeFocused();
+    }
+    await page.setViewportSize({ width: 768, height: 900 });
+    await layers.press('Enter');
+    await dialog.getByRole('button', { name: 'Hero', exact: true }).press('Enter');
+    const replacement = view.getByRole('dialog', { name: 'Inspector' });
+    await expect(replacement.getByRole('button', { name: 'На холст' })).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    expect(await replacement.evaluate(el => el.contains(document.activeElement))).toBe(true);
+    await page.keyboard.press('Tab');
+    await expect(replacement.getByRole('button', { name: 'На холст' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(inspector).toBeFocused();
+    await inspector.press('Enter');
+    await page.setViewportSize({ width: 1024, height: 900 });
+    await expect(replacement).not.toBeVisible();
+    await expect(heading).toBeFocused();
+    const ai = view.getByRole('button', { name: 'AI Chat', exact: true });
+    await ai.press('Enter');
+    const chat = view.getByRole('dialog', { name: 'AI Chat' });
+    await expect(chat).toContainText('Резерв доступен');
+    const prompt = chat.getByRole('textbox');
+    await prompt.fill('Локальный ввод без отправки');
+    for (const width of [320, 390, 801, 1024]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect(prompt).toBeFocused();
+      await expect(prompt).toHaveValue('Локальный ввод без отправки');
+    }
+    await page.keyboard.press('Escape');
+    await expect(ai).toBeFocused();
+    await expect(locator).toHaveValue(pin);
+    await expect(view.getByTestId('pilot-revision')).toHaveText(revision!);
+    await expect(view.getByTestId('pilot-digest')).toHaveText(digest!);
+    expect(proposals).toBe(0);
+    expect(writes).toBe(0);
+    await budgetCounters(server.info.state, writes, info, 0);
+  } finally { await cleanup(children); }
+});
+
+test('Protected Studio transfers desktop Layers and Inspector focus to their mobile controls', async ({ page }) => {
+  const children: Instance[] = [];
+  try {
+    await page.setViewportSize({ width: 1024, height: 900 });
+    const server = await start(children, adoptionFlags);
+    await enter(page, server);
+    const title = 'Панели Studio — фокус';
+    await createAdopted(page, title);
+    await openAdopted(page, title).press('Enter');
+    const view = visibleStudio(page);
+    const tree = view.getByRole('navigation', { name: 'Слои страницы' });
+    const hero = tree.getByRole('button', { name: 'Hero', exact: true });
+    const layers = view.getByRole('button', { name: 'Слои', exact: true });
+    const inspector = view.getByRole('button', { name: 'Inspector', exact: true });
+    const zoom = view.getByRole('combobox', { name: 'Масштаб' });
+    for (const [desktop, mobile] of [[1024, 800], [801, 800], [801, 799]]) {
+      await page.setViewportSize({ width: desktop, height: 900 });
+      await hero.focus();
+      await page.setViewportSize({ width: mobile, height: 900 });
+      await expect(tree).toHaveCount(0);
+      await expect(layers, `Active after resize: ${await page.evaluate(() => document.activeElement?.tagName)}`).toBeFocused();
+      await expect(layers).toHaveCSS('outline-style', 'solid');
+      await page.keyboard.press('Tab');
+      await expect(inspector).toBeFocused();
+      await zoom.focus();
+      await page.setViewportSize({ width: desktop, height: 900 });
+      await expect(hero).toBeVisible();
+      await expect(zoom).toBeFocused();
+    }
+    await hero.press('Enter');
+    const field = view.getByRole('complementary', { name: 'Inspector WebPage' }).getByLabel(/^Заголовок/);
+    await field.fill('Черновик защищённого пилота');
+    await page.setViewportSize({ width: 800, height: 900 });
+    await expect(inspector).toBeFocused();
+    await inspector.press('Enter');
+    await expect(view.getByRole('dialog', { name: 'Inspector' }).getByLabel(/^Заголовок/)).toHaveValue('Черновик защищённого пилота');
+    await page.keyboard.press('Escape');
+    await expect(inspector).toBeFocused();
+  } finally { await cleanup(children); }
+});
+
 test('Unified Workspace adopts real project cards and preserves independent Hero and section drafts', async ({page,browser},info)=>{
   const children:Instance[]=[];
   try {
@@ -3247,7 +3369,7 @@ test('Unified Workspace uses exact owner results with responsive sorting, local 
     await lib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Избранное',exact:true}).click();
     await expect(lib.locator('.lib-card')).toHaveCount(1);
     await lib.getByRole('navigation',{name:'Рабочее пространство'}).getByRole('button',{name:'Все проекты',exact:true}).click();
-    for(const width of [1440,1024,801,800,768,390,320]){
+    for(const width of [1440,1024,801,800,799,768,390,320]){
       await page.setViewportSize({width,height:900});
       const theme=lib.getByLabel('Тема оболочки');
       for(const mode of ['light','dark','system']){

@@ -153,7 +153,7 @@ export function WorkspaceShell({ initial = initialWorkspaceState, active = true,
         </>}
       </div>
     </div>
-    <MobileNavigation open={active && narrow && state.navOpen} onClose={closeNav} content={content}>{sidebar(true)}</MobileNavigation>
+    <MobileNavigation open={active && narrow && state.navOpen} onClose={closeNav} content={content} trigger={menuTrigger}>{sidebar(true)}</MobileNavigation>
     <Modal title="Технический раздел" open={active && modal === 'technical'} onClose={() => setModal(null)}><div className="z-modal-body"><h3>Лаборатория компонентов</h3><p>Технический раздел ЗАРЯ: JSON, варианты, Renderer, Validator, Theme Editor и локальный экспериментальный холст. Он не связан с Canvas проекта и не является готовым каталогом дизайн-систем.</p><p>Проект Workspace останется в памяти при обычном переходе и возврате. Перезагрузка страницы сбрасывает mock-данные.</p><a href={applicationHref('laboratory')} onClick={event => { setModal(null); onLaboratory?.(event); }}>Открыть лабораторию компонентов</a></div></Modal>
     <Modal title="История обсуждения" open={active && modal === 'history'} onClose={() => setModal(null)}>
       <div className="z-modal-body"><p>Сообщения текущего общего чата.</p>

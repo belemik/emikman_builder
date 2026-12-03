@@ -95,6 +95,9 @@ export function WebPageEditor({ session, onBack, storageControls, projectLabel, 
   const attachMobileTools = useResizeFocus<HTMLDivElement>(!narrow, title);
   const inspectorTitle = useRef<HTMLHeadingElement>(null);
   const inspectorTrigger = useRef<HTMLButtonElement>(null);
+  const layersTrigger = useRef<HTMLButtonElement>(null);
+  const attachDesktopLayers = useResizeFocus(narrow, layersTrigger);
+  const attachDesktopInspector = useResizeFocus(narrow, inspectorTrigger);
   const previewTrigger = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement>(null);
   const shell = useRef<HTMLElement>(null);
@@ -186,7 +189,7 @@ export function WebPageEditor({ session, onBack, storageControls, projectLabel, 
       <span aria-live="polite">{session.pending ? 'Примените или отмените черновики' : session.feedback}</span>
     </div>}
     {!accepted.valid ? <p role="alert">{accepted.issue.path} · {accepted.issue.message}</p> : <div className="ze-layout">
-      {!preview && !narrow && <ShellSidebar label="Слои" className="ze-side"><PanelHeading icon="layers">Слои</PanelHeading>{tree}</ShellSidebar>}
+      {!preview && !narrow && <ShellSidebar ref={attachDesktopLayers} label="Слои" className="ze-side"><PanelHeading icon="layers">Слои</PanelHeading>{tree}</ShellSidebar>}
       <section className="ze-stage" aria-label={preview ? 'Preview WebPage' : 'Canvas WebPage'}>
         <div className="ze-stagebar"><span><Glyph name={preview ? 'eye' : 'window'} />{preview ? 'Preview' : 'Canvas'}{preview && session.pending && <small>{storageControls ? 'Применённая версия' : 'Подтверждённая версия'}</small>}</span>
           <label>Масштаб <select value={zoom} onChange={e => setZoom(e.target.value)} aria-label="Масштаб"><option value="fit">Вписать</option>{[0.5, 0.75, 1].map(z => <option key={z} value={z}>{z * 100}%</option>)}</select></label></div>
@@ -209,17 +212,17 @@ export function WebPageEditor({ session, onBack, storageControls, projectLabel, 
             <WebPageRenderer page={accepted.value} selectedSection={preview ? undefined : activeSection?.id}
               onSelectSection={preview ? undefined : (id, trigger) => select(sectionLayer(id), false, trigger)} />
             {shared?.render('site-footer', preview ? undefined : trigger => select('site-footer', false, trigger))}</div></div></div>
-        {narrow && !preview && <div ref={attachMobileTools} className="ze-mobile-tools"><button aria-haspopup="dialog" onClick={e => {
+        {narrow && !preview && <div ref={attachMobileTools} className="ze-mobile-tools"><button ref={layersTrigger} aria-haspopup="dialog" onClick={e => {
           returnFocus.current = e.currentTarget; setPanel('layers');
         }}><Glyph name="layers" />Слои</button>
           <button ref={inspectorTrigger} aria-haspopup="dialog" onClick={e => {
             returnFocus.current = e.currentTarget; setPanel('inspector');
           }}><Glyph name="controls" />Inspector</button></div>}
       </section>
-      {!preview && !narrow && <aside className="ze-side ze-right" aria-label="Inspector WebPage"><h2 ref={inspectorTitle} tabIndex={-1} className="zs-panel-heading"><Glyph name="controls" />Inspector</h2>{properties()}</aside>}
+      {!preview && !narrow && <aside ref={attachDesktopInspector} className="ze-side ze-right" aria-label="Inspector WebPage"><h2 ref={inspectorTitle} tabIndex={-1} className="zs-panel-heading"><Glyph name="controls" />Inspector</h2>{properties()}</aside>}
     </div>}
     <Modal key={panel === 'layers' ? 'layers' : 'inspector'} title={panel === 'layers' ? 'Слои' : 'Inspector'}
-      open={narrow && !!panel} onClose={() => setPanel(null)} dismissLabel="На холст" returnFocusRef={returnFocus} returnFocusSelector=".ze-identity h1">
+      open={narrow && !!panel} onClose={() => setPanel(null)} dismissLabel="На холст" returnFocusRef={returnFocus} returnFocusFallbackRef={title}>
       {panel === 'layers' ? tree : properties(() => {
         returnFocus.current = previewTrigger.current;
         setPanel(null); changePreview(true);

@@ -110,7 +110,7 @@ test('Unified chrome keeps the Workspace and Studio controls aligned across mode
 
   await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
   await page.goto('./?demo=workspace');
-  for (const width of [1920, 1440, 1024, 801, 800, 768, 390, 320]) {
+  for (const width of [1920, 1440, 1024, 801, 800, 799, 768, 390, 320]) {
     const compact = width <= 800;
     await page.setViewportSize({ width, height: 900 });
     await expect(shell).toHaveCount(1);
@@ -212,4 +212,70 @@ test('Studio restores focus from closed mobile Layers to the editor on desktop',
   await expect(panel).not.toBeVisible();
   await expect(heading).toBeFocused();
   expect(requests).toEqual([]);
+});
+
+test('Studio transfers desktop Layers and Inspector focus to their mobile controls', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await page.goto('./?demo=workspace');
+  await page.getByRole('button', { name: 'Страница события', exact: true }).press('Enter');
+  const tree = page.getByRole('navigation', { name: 'Слои страницы' });
+  const layers = page.getByRole('button', { name: 'Слои', exact: true });
+  const inspector = page.getByRole('button', { name: 'Inspector', exact: true });
+  const hero = tree.getByRole('button', { name: 'Hero', exact: true });
+  const zoom = page.getByRole('combobox', { name: 'Масштаб' });
+  for (const [desktop, mobile] of [[1024, 800], [801, 800], [801, 799]]) {
+    await page.setViewportSize({ width: desktop, height: 900 });
+    await hero.focus();
+    await page.setViewportSize({ width: mobile, height: 900 });
+    await expect(tree).toHaveCount(0);
+    await expect(layers, `Active after resize: ${await page.evaluate(() => document.activeElement?.tagName)}`).toBeFocused();
+    await expect(layers).toHaveCSS('outline-style', 'solid');
+    await page.keyboard.press('Tab');
+    await expect(inspector).toBeFocused();
+    await zoom.focus();
+    await page.setViewportSize({ width: desktop, height: 900 });
+    await expect(hero).toBeVisible();
+    await expect(zoom).toBeFocused();
+  }
+  await hero.press('Enter');
+  const field = page.getByRole('complementary', { name: 'Inspector WebPage' }).getByLabel(/^Заголовок/);
+  await field.fill('Черновик фокуса');
+  await page.setViewportSize({ width: 800, height: 900 });
+  await expect(inspector).toBeFocused();
+  await inspector.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Inspector' });
+  await expect(dialog.getByLabel(/^Заголовок/)).toHaveValue('Черновик фокуса');
+  await page.keyboard.press('Escape');
+  await expect(inspector).toBeFocused();
+  await inspector.press('Enter');
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await expect(dialog).not.toBeVisible();
+  await expect(page.locator('.ze-identity h1')).toBeFocused();
+  await expect(field).toHaveValue('Черновик фокуса');
+});
+
+test('Settings keeps focus after mobile navigation hands off its dialog across resize', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.goto('./?demo=workspace');
+  await page.getByRole('button', { name: 'Открыть меню' }).press('Enter');
+  const drawer = page.getByRole('dialog', { name: 'Мобильная навигация' });
+  await drawer.getByRole('button', { name: 'Открыть демонстрационный профиль' }).press('Enter');
+  await drawer.getByRole('button', { name: 'Настройки', exact: true }).press('Enter');
+  const settings = page.getByRole('dialog', { name: 'Настройки', exact: true });
+  const close = settings.getByRole('button', { name: 'Закрыть: Настройки' });
+  await expect(drawer).not.toBeVisible();
+  await expect(close).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  const system = settings.getByRole('button', { name: 'Системная', exact: true });
+  await expect(system).toBeFocused();
+  for (const width of [1024, 800, 801]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(system).toBeFocused();
+  }
+  await page.keyboard.press('Tab');
+  await expect(close).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(settings).not.toBeVisible();
+  await expect(page.getByRole('button', { name: 'Скрыть меню' })).toBeFocused();
+  expect(await page.evaluate(() => document.body.style.overflow)).not.toBe('hidden');
 });

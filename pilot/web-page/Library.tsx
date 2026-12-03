@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { BrandMark, Glyph } from '../../src/studio/Controls';
 import { ThemeSelect } from '../../src/studio/Theme';
 import { ComponentBoard } from '../../src/studio/ComponentBoard';
@@ -64,23 +64,8 @@ export function Library({createTitle,onCreateTitleChange,requiresReauth,restoreC
  const focusHeading=useRef<HTMLHeadingElement>(null), menuTrigger=useRef<HTMLButtonElement|null>(null);
  const drawerTrigger = useRef<HTMLButtonElement>(null);
  const attachDesktopRail = useResizeFocus(narrow, drawerTrigger);
- const triggerHadFocus = useRef(false);
- const attachDrawerTrigger = useCallback((element: HTMLButtonElement | null) => {
-   const previous = drawerTrigger.current;
-   if (!element && previous) triggerHadFocus.current = previous.ownerDocument.activeElement === previous;
-   drawerTrigger.current = element;
- }, []);
- useLayoutEffect(() => {
-   if (narrow) return;
-   if (triggerHadFocus.current) {
-     triggerHadFocus.current = false;
-     const focused = document.activeElement;
-     if (focused === document.body || focused === document.documentElement) {
-       focusHeading.current?.focus({ preventScroll: true });
-     }
-   }
-   if (drawer) D(false);
- }, [narrow, drawer]);
+ const attachDrawerTrigger = useResizeFocus(!narrow, focusHeading, drawerTrigger);
+ useEffect(() => { if (!narrow) D(false); }, [narrow]);
  const coverKeysSeen=useRef(new Set<string>()), coverAbort=useRef<AbortController>(null);
  const opener=useRef<{projectId:string; buttonId:string}>(null);
  const projects=useMemo(()=>{const groups=new Map<string,Doc[]>();for(const d of documents){const id=d.revision.projectId;if(!groups.has(id))groups.set(id,[]);groups.get(id)!.push(d)}

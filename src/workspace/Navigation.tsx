@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { BrandMark, Glyph } from '../studio/Controls';
 import type { User } from '../account';
 import { Avatar, CloseButton, Icon } from '../ui';
-import { Popover, containDialogTab } from './Overlays';
+import { Popover, closeDialogWithFocus, containDialogTab, isAvailableFocusTarget } from './Overlays';
 import type { MockProject } from './model';
 
 export function ShellHeader({ identity, context, theme, actions, className }: {
@@ -45,21 +45,21 @@ export function useNarrow() {
 }
 
 /** Restore focus when the breakpoint unmounts the element that held it. */
-export function useResizeFocus<T extends HTMLElement>(restore: boolean, destination: RefObject<HTMLElement | null>) {
-  const source = useRef<T>(null);
+export function useResizeFocus<T extends HTMLElement>(restore: boolean, destination: RefObject<HTMLElement | null>, sourceRef?: RefObject<T | null>) {
+  const internalSource = useRef<T>(null);
+  const source = sourceRef ?? internalSource;
   const lostFocus = useRef(false);
   const attach = useCallback((element: T | null) => {
     const previous = source.current;
     if (!element && previous) lostFocus.current = previous.contains(previous.ownerDocument.activeElement);
     source.current = element;
-  }, []);
+  }, [source]);
   useLayoutEffect(() => {
     const hadFocus = lostFocus.current;
     lostFocus.current = false;
     const target = destination.current;
-    if (!restore || !hadFocus || !target?.getClientRects().length) return;
-    const document = target.ownerDocument;
-    if (document.activeElement === document.body || document.activeElement === document.documentElement) {
+    if (!restore || !hadFocus || !isAvailableFocusTarget(target)) return;
+    if (!isAvailableFocusTarget(target.ownerDocument.activeElement)) {
       target.focus({ preventScroll: true });
     }
   });
@@ -122,24 +122,23 @@ export function Sidebar({ mobile, allProjects, recentIds, currentProject, sectio
 }
 
 /** Native modal navigation provides inert background and keyboard focus trapping. */
-export function MobileNavigation({ open, onClose, content, children }: { open: boolean; onClose: () => void; content: RefObject<HTMLDivElement | null>; children: ReactNode }) {
+export function MobileNavigation({ open, onClose, content, trigger, children }: { open: boolean; onClose: () => void; content: RefObject<HTMLDivElement | null>; trigger: RefObject<HTMLButtonElement | null>; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null); const close = useRef(onClose); close.current = onClose;
   useEffect(() => {
     const dialog = ref.current; if (!open || !dialog) return;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previous = document.activeElement;
     const bodyOverflow = document.body.style.overflow;
     const main = content.current; const mainOverflow = main?.style.overflow ?? ''; const top = main?.scrollTop ?? 0;
     const position = { x: window.scrollX, y: window.scrollY };
     document.body.style.overflow = 'hidden'; if (main) main.style.overflow = 'hidden';
     dialog.showModal(); dialog.querySelector<HTMLButtonElement>('[aria-label="Закрыть меню"]')?.focus();
     return () => {
-      dialog.close(); document.body.style.overflow = bodyOverflow;
+      closeDialogWithFocus(dialog, previous, () => [previous, trigger.current].find(isAvailableFocusTarget));
+      document.body.style.overflow = bodyOverflow;
       if (main) { main.style.overflow = mainOverflow; main.scrollTop = top; }
       window.scrollTo(position.x, position.y);
-      if (previous?.isConnected) previous.focus({ preventScroll: true });
-      else document.querySelector<HTMLElement>('[data-menu-trigger]')?.focus({ preventScroll: true });
     };
-  }, [open, content]);
+  }, [open, content, trigger]);
   return <dialog className="z-mobile-nav" ref={ref} aria-label="Мобильная навигация" onKeyDown={containDialogTab} onCancel={event => { event.preventDefault(); close.current(); }}>
     {open && children}
   </dialog>;

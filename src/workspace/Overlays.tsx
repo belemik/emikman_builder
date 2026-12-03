@@ -2,12 +2,33 @@ import { useEffect, useId, useRef, type ReactNode, type RefObject, type Keyboard
 import { CloseButton } from '../ui';
 import type { ThemeMode } from './theme';
 
+/** A connected element can still belong to a parked Studio or a closed dialog. */
+export function isAvailableFocusTarget(target: Element | null | undefined): target is HTMLElement {
+  return target instanceof HTMLElement && target.isConnected
+    && target !== target.ownerDocument.body && target !== target.ownerDocument.documentElement
+    && !target.closest('[hidden], [inert], dialog:not([open])') && !target.matches(':disabled')
+    && target.getClientRects().length > 0 && getComputedStyle(target).visibility === 'visible';
+}
+
+/** A closing dialog may recover its own focus. Another dialog or screen can already own it. */
+export function closeDialogWithFocus(dialog: HTMLDialogElement, previous: Element | null, resolve: () => HTMLElement | undefined) {
+  const doc = dialog.ownerDocument;
+  const before = doc.activeElement;
+  const owned = dialog.contains(before) || !isAvailableFocusTarget(before);
+  dialog.close();
+  if (!owned) return;
+  const current = doc.activeElement;
+  if (current !== previous && isAvailableFocusTarget(current)) return;
+  const target = resolve();
+  if (target && current !== target) target.focus({ preventScroll: true });
+}
+
 /** Keep Tab within the visible dialog controls, including nested popovers. */
 export function containDialogTab(event: KeyboardEvent<HTMLDialogElement>) {
   if (event.key !== 'Tab') return;
   const dialog = event.currentTarget;
   const controls = [...dialog.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]')]
-    .filter(control => control.getClientRects().length > 0 && getComputedStyle(control).visibility !== 'hidden');
+    .filter(isAvailableFocusTarget);
   const first = controls[0]; const last = controls[controls.length - 1];
   if (!first) { event.preventDefault(); return; }
   if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
@@ -28,24 +49,23 @@ export function Modal({ title, open, onClose, children, dismissLabel, initialFoc
   useEffect(() => {
     const dialog = ref.current;
     if (!open || !dialog) return;
-    const active = document.activeElement;
-    const previous = active instanceof HTMLElement && active !== document.body && active !== document.documentElement ? active : null;
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    const doc = dialog.ownerDocument;
+    const previous = doc.activeElement;
+    const scope = dialog.closest('.ze-shell, [data-library-session], .lib-frame, .zs-platform') ?? dialog.parentElement;
+    const ownedTarget = (target: Element | null | undefined): target is HTMLElement =>
+      isAvailableFocusTarget(target) && !!scope?.contains(target);
+    const overflow = doc.body.style.overflow;
+    doc.body.style.overflow = 'hidden';
     dialog.showModal();
-    initialFocusRef?.current?.focus();
+    if (isAvailableFocusTarget(initialFocusRef?.current)) initialFocusRef.current.focus();
     return () => {
-      dialog.close(); document.body.style.overflow = overflow;
-      if (returnFocusRef?.current?.isConnected) {
-        returnFocusRef.current.focus({ preventScroll: true });
-      } else if (returnFocusFallbackRef) {
-        // A responsive opener can disappear while focus is still inside the native dialog.
-        const focused = document.activeElement;
-        const hasVisibleFocus = focused && focused !== document.body && focused !== document.documentElement
-          && !dialog.contains(focused) && focused.getClientRects().length > 0 && getComputedStyle(focused).visibility === 'visible';
-        if (!hasVisibleFocus) returnFocusFallbackRef.current?.focus({ preventScroll: true });
-      } else if (previous?.isConnected) previous.focus({ preventScroll: true });
-      else (document.querySelector<HTMLElement>(returnFocusSelector) ?? document.querySelector<HTMLElement>('[data-menu-trigger]'))?.focus({ preventScroll: true });
+      closeDialogWithFocus(dialog, previous, () => {
+        const target = [returnFocusRef?.current, previous, returnFocusFallbackRef?.current].find(ownedTarget);
+        if (target || returnFocusFallbackRef || !scope) return target;
+        return [...scope.querySelectorAll(returnFocusSelector)].find(ownedTarget)
+          ?? [...scope.querySelectorAll('[data-menu-trigger]')].find(ownedTarget);
+      });
+      doc.body.style.overflow = overflow;
     };
   }, [open, initialFocusRef, returnFocusRef, returnFocusFallbackRef, returnFocusSelector]);
   return <dialog className="z-modal" ref={ref} aria-labelledby={id} onKeyDown={containDialogTab} onCancel={event => { event.preventDefault(); onClose(); }}>
