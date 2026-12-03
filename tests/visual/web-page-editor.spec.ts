@@ -150,10 +150,13 @@ test('Component Board searches the Registry and compares the pinned WDeaf Button
   expect(await page.evaluate(async () => (await document.fonts.load('500 12px "WDeaf Board Manrope"', 'Button label'))
     .some(face => face.status === 'loaded' && face.weight === '500'))).toBe(true);
   await expect(button).toHaveCSS('font-family', /WDeaf Board Manrope/);
-  const rendered = await button.boundingBox();
-  expect(rendered?.height).toBe(35);
-  // The source frame is fixed. The Renderer fits the label with browser font metrics.
-  expect(Math.abs((rendered?.width ?? 0) - 101)).toBeLessThanOrEqual(2);
+  async function expectButtonGeometry() {
+    const rendered = await button.boundingBox();
+    expect(rendered?.height).toBe(35);
+    // The source frame is fixed. The Renderer fits the label with browser font metrics.
+    expect(Math.abs((rendered?.width ?? 0) - 101)).toBeLessThanOrEqual(2);
+  }
+  await expectButtonGeometry();
   await expect(button).toHaveCSS('padding-left', '16px');
   await expect(button).toHaveCSS('padding-right', '16px');
   await expect(button).toHaveCSS('border-radius', '4px');
@@ -180,6 +183,7 @@ test('Component Board searches the Registry and compares the pinned WDeaf Button
     expect(await id()).toBe(node);
     await expect(button).toHaveAttribute('data-figma-node', node);
     await expect(button).toHaveCSS('background-color', paint);
+    await expectButtonGeometry();
   }
   await expect(button).toBeDisabled();
   await board.getByText('Component Creed', { exact: true }).click();

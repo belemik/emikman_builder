@@ -193,6 +193,8 @@ function StrictButtonPreview({ state }: { state: ButtonState }) {
     if (!button || !container) return;
     loadBoardFont(container.host, button.ownerDocument.fonts);
     button.style.fontFamily = `"${boardFontName}", Manrope, sans-serif`;
+    // Preserve fractional glyph advances for the comparison with the Figma sample.
+    button.style.textRendering = 'geometricPrecision';
   }, [container, state]);
 
   return <div className="zs-board-strict" style={{ color: tokens['text/default/body'].value }} ref={connect}>
