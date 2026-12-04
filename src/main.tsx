@@ -19,6 +19,7 @@ import '@fontsource/manrope/800.css';
 import './renderer/styles.css';
 import { AccountButton, type User, type LogoutActions } from './account';
 import { ThemeProvider } from './studio/Theme';
+import './studio/component-board.css';
 import { ApplicationShell } from './application/ApplicationShell';
 import './workspace/workspace.css';
 import './ux-pilot/pilot.css';

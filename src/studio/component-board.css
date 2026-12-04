@@ -1,0 +1,207 @@
+.zs-platform .zs-component-board {
+  container-type: inline-size;
+  justify-items: stretch;
+  min-inline-size: 0;
+  gap: 20px;
+}
+
+.zs-component-board .zs-board-heading h1 {
+  font-size: clamp(32px, 7cqi, 44px);
+}
+
+.zs-board-tools,
+.zs-board-layout,
+.zs-board-details,
+.zs-board-compare,
+.zs-board-facts {
+  display: grid;
+  min-inline-size: 0;
+  gap: 12px;
+}
+
+.zs-board-tools {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  align-items: end;
+}
+
+.zs-board-field {
+  display: grid;
+  min-inline-size: 0;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.zs-board-field :is(input, select) {
+  width: 100%;
+  background: var(--zs-input);
+  border-color: var(--zs-control-border);
+  color: var(--text);
+  font-weight: 400;
+}
+
+.zs-board-results,
+.zs-board-passport,
+.zs-board-families {
+  min-inline-size: 0;
+}
+
+.zs-board-result-count {
+  color: var(--sub);
+  padding-block-end: 8px;
+}
+
+.zs-board-layout {
+  align-items: start;
+}
+
+.zs-board-families {
+  display: grid;
+  gap: 4px;
+  max-block-size: 220px;
+  overflow: auto;
+  padding: 5px;
+}
+
+.zs-platform .zs-board-families .z-button {
+  display: grid;
+  justify-items: start;
+  justify-content: start;
+  gap: 2px;
+  min-block-size: 44px;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.zs-board-families small {
+  color: var(--sub);
+}
+
+.zs-platform .zs-board-families .z-button[aria-pressed=true] {
+  background: var(--tint) !important;
+  border-color: var(--zs-control-border) !important;
+}
+
+.zs-board-passport {
+  display: grid;
+  gap: 12px;
+  padding: clamp(12px, 3cqi, 24px);
+  border: 1px solid var(--line);
+  border-radius: var(--zs-card-radius);
+  background: var(--card);
+  overflow-wrap: anywhere;
+}
+
+.zs-board-passport header {
+  display: grid;
+  gap: 4px;
+}
+
+.zs-board-facts {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  margin: 0;
+}
+
+.zs-board-facts dt,
+.zs-board-compare small {
+  color: var(--sub);
+  font-size: 12px;
+}
+
+.zs-board-facts dd,
+.zs-board-compare figure {
+  margin: 0;
+}
+
+.zs-board-compare {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  align-items: stretch;
+}
+
+.zs-board-compare figure {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.zs-board-compare figcaption {
+  font-weight: 600;
+}
+
+.zs-board-compare small {
+  display: block;
+  font-weight: 400;
+}
+
+.zs-board-stage {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  min-block-size: 96px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--zs-panel-radius);
+  background: white;
+  color-scheme: light;
+}
+
+.zs-board-stage svg {
+  display: block;
+}
+
+.zs-board-strict:focus-within {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+
+.zs-board-creed {
+  padding: 8px 0;
+  border-block-start: 1px solid var(--line);
+}
+
+.zs-board-creed summary {
+  cursor: pointer;
+  width: fit-content;
+  font-weight: 600;
+}
+
+.zs-board-creed > :not(summary) {
+  margin-block-start: 8px;
+}
+
+.zs-board-empty {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+
+@container (min-width: 640px) {
+  .zs-board-layout {
+    grid-template-columns: minmax(180px, 230px) minmax(0, 1fr);
+  }
+
+  .zs-board-families {
+    max-block-size: 520px;
+  }
+}
+
+/* Only the English label in the comparison needs this installed face. */
+.zs-board-strict {
+  --zs-board-font-source: url('@fontsource/manrope/files/manrope-latin-500-normal.woff2?inline');
+}
+
+.zs-board-original-message {
+  color: #445371;
+  text-align: center;
+}
+
+.zs-board-source-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.zs-board-source-actions [role="status"]:empty {
+  display: none;
+}
