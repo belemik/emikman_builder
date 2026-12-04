@@ -56,6 +56,7 @@ type ManagedStudio = {
   close:()=>void;
   report:(id:string,activity:StudioActivity)=>void;
   acknowledge:(receipt:LibraryReceipt)=>void;
+  invalidateWorkspaceRefresh:()=>void;
 };
 type OpenDocument = {
   confirmed: Confirmed;
@@ -265,7 +266,6 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const [ownSession, setOwnSession] = useState<BrowserSession | null>(null);
   const session = managed?.session ?? ownSession;
   const token = session?.handle ?? '';
-  const setSession = managed?.updateSession ?? setOwnSession;
   const [loggingIn, setLoggingIn] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [signingOut, setSigningOut] = useState(false);
@@ -384,6 +384,19 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const receiptDrafts = managed?.receiptDrafts ?? localReceiptDrafts;
   const writing = useRef(false);
   const listRequest = useRef(0);
+  const workspaceRefresh = useRef<{ session: BrowserSession; request: number }>(null);
+  const invalidateWorkspaceRefresh = managed?.invalidateWorkspaceRefresh ?? (() => {
+    if (workspaceRefresh.current?.request === listRequest.current) ++listRequest.current;
+    workspaceRefresh.current = null;
+  });
+  function setSession(next: BrowserSession) {
+    if (managed) managed.updateSession(next);
+    else {
+      ++listRequest.current;
+      workspaceRefresh.current = null;
+      setOwnSession(next);
+    }
+  }
   // A managed Studio can stay mounted while parked. Invalidate reads from the
   // previous visibility/lease before a late fulfillment can update its snapshot.
   useLayoutEffect(() => {
@@ -529,6 +542,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   async function write(command: Command, reconcile = false) {
     if (writing.current || pageRead.current !== null || needsReauth || reauth === 'checking' || signingOut || receiptExpired
       || (reconcile ? pending !== command : pending !== null)) return;
+    invalidateWorkspaceRefresh();
     writing.current = true;
     setRetryHeading(null);
     const sentDraft = reconcile ? submittedSiteDraft : siteDraft;
@@ -657,6 +671,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     } catch {
       setReceiptRecovery({ kind: 'unknown', command });
     } finally {
+      invalidateWorkspaceRefresh();
       writing.current = false;
     }
   }
@@ -664,6 +679,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   async function verifyExpiredOperation(trigger: HTMLButtonElement) {
     if (receiptRecovery?.kind !== 'expired' || writing.current || pageRead.current !== null
       || needsReauth || reauth === 'checking' || signingOut) return;
+    invalidateWorkspaceRefresh();
     writing.current = true;
     const startedWithFocus = document.activeElement === trigger;
     setCheckingRecovery(true);
@@ -685,13 +701,19 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     } catch {
       setRecoveryError(true);
     } finally {
+      invalidateWorkspaceRefresh();
       writing.current = false;
       setCheckingRecovery(false);
     }
   }
 
-  async function refreshDocuments(currentToken: string, background = false) {
+  async function refreshDocuments(currentToken: string, background = false, reuse?: BrowserSession) {
+    // A ready Workspace keeps its cards during navigation refresh. Retry in
+    // the error state always starts a new read.
+    const currentRefresh = workspaceRefresh.current;
+    if (reuse && currentRefresh?.session === reuse && currentRefresh.request === listRequest.current) return;
     const request = ++listRequest.current;
+    if (reuse) workspaceRefresh.current = { session: reuse, request };
     if (!background || managed) setDocumentList({ kind: 'loading' });
     try {
       const list = await listDocuments(currentToken);
@@ -700,6 +722,8 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       if (request !== listRequest.current) return;
       setDocumentList({ kind: 'error' });
       if (error instanceof Error && error.message === 'C_WEB_SESSION') setExpiredToken(currentToken);
+    } finally {
+      if (workspaceRefresh.current?.request === request) workspaceRefresh.current = null;
     }
   }
 
@@ -1034,27 +1058,30 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     onCancelCreate={() => { setCreateAwaitingReauth(false); setCreateTitle(''); }}
     documents={documentList.kind==='ready'?documentList.documents:[]} listState={workspaceList.kind}
     truncated={documentList.kind==='ready'&&documentList.truncated}
-    busy={locked} createBlocked={receiptExpired} refresh={()=>void refreshDocuments(token,true)}
+    busy={locked} createBlocked={receiptExpired} refresh={()=>void refreshDocuments(token,true,documentList.kind==='ready'?session:undefined)}
     feedback={<>{libraryFeedback}{authNotice}{reconciliation}{needsReauth && reauthorization}{recoveryFeedback}<ExpiredReceiptDrafts drafts={receiptDrafts} />{leaveDialog}</>} create={createFromLibrary}
     signOut={()=>{setLogoutError(false);setLeaving('logout')}} receipt={libraryReceipt}
     studio={(target,visible,projectName,back,close,report,acknowledgeReceipt)=><Pilot onSignedOut={onSignedOut}
-      managed={{target,visible,projectName,session,list:documentList,updateSession:setSession,back,close,report,acknowledge:acknowledgeReceipt,
+      managed={{target,visible,projectName,session,list:documentList,updateSession:setSession,back,close,report,acknowledge:acknowledgeReceipt,invalidateWorkspaceRefresh,
         receiptDrafts, saveReceiptDraft:draft=>{setReceiptDrafts(previous=>[...previous,draft]);void refreshDocuments(token,true);}}}/>}/>;
   if(!active && managed) return <StudioDocumentWorkspace actions={<div className="zs-row">
     <button className="z-button" type="button" disabled={libraryBlocked} onClick={managed.back}>В библиотеку</button>{logout}</div>}>
     {display === 'idle' ? <p role="status">Открываем страницу…</p> : message}{authNotice}{reauthorization}{status==='denied'&&<button type="button" className="z-button" disabled={locked || readingPage}
       onClick={()=>void reopen(managed.target.locator,managed.target.doc,managed.target.view,false,true)}>Повторить открытие</button>}
   </StudioDocumentWorkspace>;
+  const historicalRevisionForm = <details className="live-reference"><summary>Открыть историческую ревизию</summary>
+    <form onSubmit={reopenReference}>
+      <label htmlFor="pilot-reopen">Ссылка на ревизию</label>
+      <textarea id="pilot-reopen" maxLength={1024} value={locatorText} onChange={e => setLocatorText(e.target.value)} />
+      <button type="submit" className="z-button" disabled={libraryEnabled ? libraryBlocked || Boolean(pending) : locked}>Открыть ревизию</button>
+    </form>
+  </details>;
   const library = libraryEnabled && <ProjectLibrary source={workspaceList} groups={projects} preferences={libraryPreferences}
     onPreferences={setLibraryPreferences} blocked={libraryBlocked} createBlocked={locked || receiptExpired} currentId={projectRevision?.projectId}
     currentTitle={active?.savedTitle} projectName={projectName} hasLocalWork={hasLocalWork} onOpen={doc => requestWorkspaceTransition({kind:'open',doc})}
     onResume={resumeStudio} onCloseProject={() => requestWorkspaceTransition()}
     onCreate={createFromLibrary} onRefresh={() => void refreshDocuments(token)} actions={<>{libraryFeedback}{authNotice}{reconciliation}{needsReauth && reauthorization}{recoveryFeedback}{logout}<ExpiredReceiptDrafts drafts={receiptDrafts} /></>}>
-    {!active && <details className="live-reference"><summary>Открыть историческую ревизию</summary><form onSubmit={reopenReference}>
-      <label htmlFor="pilot-reopen">Ссылка на ревизию</label>
-      <textarea id="pilot-reopen" maxLength={1024} value={locatorText} onChange={e => setLocatorText(e.target.value)} />
-      <button type="submit" className="z-button" disabled={libraryBlocked || Boolean(pending)}>Открыть ревизию</button>
-    </form></details>}
+    {!active && historicalRevisionForm}
   </ProjectLibrary>;
   if (!active && libraryEnabled) return <>{library}{leaveDialog}</>;
   if (!active) return <StudioDocumentWorkspace actions={<div className="zs-row live-actions">
@@ -1087,11 +1114,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
         {documentList.kind === 'ready' && documentList.truncated && <p>Показана часть документов. Доступ по сохранённой ссылке остаётся доступен.</p>}
       </div>
     </section>
-    <details className="live-reference"><summary>Открыть историческую ревизию</summary><form onSubmit={reopenReference}>
-      <label htmlFor="pilot-reopen">Ссылка на ревизию</label>
-      <textarea id="pilot-reopen" maxLength={1024} value={locatorText} onChange={e => setLocatorText(e.target.value)} />
-      <button type="submit" className="z-button" disabled={locked}>Открыть ревизию</button>
-    </form></details>
+    {historicalRevisionForm}
     {leaveDialog}
   </StudioDocumentWorkspace>;
 

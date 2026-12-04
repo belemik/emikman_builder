@@ -4702,6 +4702,140 @@ function listBarrier() {
   return { ready, release };
 }
 
+test('Workspace shares only the current pending background list across rapid Studio returns', async ({ page }, info) => {
+  const children: Instance[] = [];
+  const arrived = listBarrier(), deliver = listBarrier();
+  const a = 'Атлас обновлений', b = 'Музей обновлений';
+  try {
+    const server = await start(children, [...adoptionFlags, '--safe-apply', '--ai-budget-fake']);
+    await enter(page, server);
+    await createAdopted(page, a);
+    await createAdopted(page, b);
+    const lib = libraryMain(page), studio = visibleStudio(page);
+    const back = () => studio.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    const resume = (title: string) => lib.getByRole('button', { name: 'Продолжить проект ' + title, exact: true }).press('Enter');
+    async function pin() {
+      return {
+        locator: JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue()),
+        revision: await studio.getByTestId('pilot-revision').textContent(),
+        digest: await studio.getByTestId('pilot-digest').textContent(),
+      };
+    }
+    await openAdopted(page, a).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    const pinA = await pin();
+    await edit(page, 'Применено в Атласе');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст Атласа');
+    await back();
+    await page.waitForLoadState('networkidle');
+    await openAdopted(page, b).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    const pinB = await pin();
+    await edit(page, 'Применено в Музее');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст Музея');
+    await page.waitForLoadState('networkidle');
+
+    let lists = 0, writes = 0, proposals = 0;
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (/\/commands\/(apply|create|add|save)-/.test(path)) writes++;
+      if (path === HEADING_PROPOSAL_ROUTE) proposals++;
+    });
+    const busy = { status: 503, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY', outcome: 'UNKNOWN_OUTCOME' } };
+    let firstPending = true, refuseNext = false;
+    await page.route('**' + studioListPath, async route => {
+      lists++;
+      if (lists === 1) {
+        const reply = await route.fetch();
+        expect(reply.status()).toBe(200);
+        arrived.release();
+        await deliver.ready;
+        firstPending = false;
+        await route.fulfill({ response: reply });
+      } else if (firstPending || refuseNext) {
+        refuseNext = false;
+        await route.fulfill(busy);
+      } else await route.continue();
+    });
+    await back();
+    await arrived.ready;
+    await resume(a);
+    expect(await pin()).toEqual(pinA);
+    await expect(studio.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Применено в Атласе');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст Атласа');
+    await back();
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    deliver.release();
+    await page.waitForLoadState('networkidle');
+    expect(lists).toBe(1);
+    await expect(openAdopted(page, a)).toBeVisible();
+    await expect(lib.getByRole('alert')).toHaveCount(0);
+
+    await resume(b);
+    expect(await pin()).toEqual(pinB);
+    await expect(studio.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Применено в Музее');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст Музея');
+    refuseNext = true;
+    await back();
+    const retry = lib.getByRole('button', { name: 'Повторить', exact: true });
+    await expect(retry).toBeVisible();
+    expect(lists).toBe(2);
+    await retry.press('Enter');
+    await expect(openAdopted(page, a)).toBeVisible();
+    expect(lists).toBe(3);
+    expect(writes).toBe(0);
+    expect(proposals).toBe(0);
+    await budgetCounters(server.info.state, writes, info, 0);
+    writeFileSync(info.outputPath('workspace-refresh.json'), JSON.stringify({ lists, writes, proposals }, null, 2));
+  } finally { deliver.release(); await cleanup(children); }
+});
+
+for (const lateStatus of [200, 401]) test(`Workspace refresh after a Studio save rejects a prior list ending in ${lateStatus}`, async ({ page }, info) => {
+  const children: Instance[] = [];
+  const arrived = listBarrier(), deliver = listBarrier();
+  const before = 'Проект до сохранения', after = 'Проект после сохранения';
+  try {
+    const server = await start(children, adoptionFlags);
+    await enter(page, server);
+    await createAdopted(page, before);
+    const lib = libraryMain(page), studio = visibleStudio(page);
+    const back = () => studio.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    await openAdopted(page, before).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    const pin = await studio.getByTestId('pilot-revision').textContent();
+    await page.waitForLoadState('networkidle');
+    let lists = 0, writes = 0;
+    page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v1')) writes++; });
+    await page.route('**' + studioListPath, async route => {
+      if (++lists !== 1) return route.continue();
+      const reply = await route.fetch();
+      expect(reply.status()).toBe(200);
+      arrived.release();
+      await deliver.ready;
+      if (lateStatus === 401) {
+        await route.fulfill({ status: 401, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_SESSION' } });
+      } else await route.fulfill({ response: reply });
+    });
+    await back();
+    await arrived.ready;
+    await lib.getByRole('button', { name: 'Продолжить проект ' + before, exact: true }).press('Enter');
+    await edit(page, after);
+    await studio.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+    await expect(studio.getByTestId('storage-status')).toHaveText('Сохранено');
+    await expect(studio.getByTestId('pilot-revision')).not.toHaveText(pin!);
+    await back();
+    await expect(openAdopted(page, after)).toBeVisible();
+    deliver.release();
+    await page.waitForLoadState('networkidle');
+    await expect(openAdopted(page, after)).toBeVisible();
+    await expect(openAdopted(page, before)).toHaveCount(0);
+    await expect(lib.getByText('Повторная авторизация', { exact: true })).toHaveCount(0);
+    expect(lists).toBe(2);
+    expect(writes).toBe(1);
+    writeFileSync(info.outputPath('workspace-save-refresh.json'), JSON.stringify({ lists, writes, lateStatus }, null, 2));
+  } finally { deliver.release(); await cleanup(children); }
+});
+
 for (const lateStatus of [503, 200]) {
   test('Studio document list ignores a parked read ending in ' + lateStatus, async ({page,browser},info)=>{
     const children:Instance[]=[];
