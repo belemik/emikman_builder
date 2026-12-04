@@ -405,6 +405,18 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     return () => { pageRead.current = null; };
   }, [token, projectRevision, siteView, needsReauth, managed?.visible, workspaceOpen]);
 
+  // Only reopen() uses this signal. Each visible Studio owns its foreground reads.
+  const foregroundReadSignal = useRef<AbortSignal | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!managedVisible) return;
+    const controller = new AbortController();
+    foregroundReadSignal.current = controller.signal;
+    return () => {
+      foregroundReadSignal.current = undefined;
+      controller.abort();
+    };
+  }, [managedVisible]);
+
   const [previewSelection, setPreviewSelection] = useState<PreviewSelection | null>(null);
   function changeSiteView(view: SiteView) {
     if (view === 'site' && siteView !== 'site') setPreviewSelection(null);
@@ -693,14 +705,16 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
 
   async function reopen(locator: Locator, listing?: WebPageDocumentSummary, view: SiteView = 'editor', inEditorPreview = false, startingProject = false) {
     if (writing.current || pending || needsReauth || reauth === 'checking' || signingOut) return;
+    const signal = foregroundReadSignal.current;
+    if (managed && !signal) return;
     const previous = startingProject ? 'idle' : status;
     const intent = Symbol();
     const route = siteView === 'site' ? window.location.hash : undefined;
-    const isCurrent = () => pageRead.current === intent && (route === undefined || route === window.location.hash);
+    const isCurrent = () => pageRead.current === intent && !signal?.aborted && (route === undefined || route === window.location.hash);
     pageRead.current = intent;
     setReadingPage(true);
     try {
-      const response = await dispatch(token, readPage(locator));
+      const response = await dispatch(token, readPage(locator), false, signal);
       if (!isCurrent()) return;
       if (response.kind === 'session-expired') {
         setExpiredToken(token);
