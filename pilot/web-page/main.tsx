@@ -56,7 +56,7 @@ type ManagedStudio = {
   close:()=>void;
   report:(id:string,activity:StudioActivity)=>void;
   acknowledge:(receipt:LibraryReceipt)=>void;
-  invalidateWorkspaceRefresh:()=>void;
+  invalidateWorkspaceList:()=>void;
 };
 type OpenDocument = {
   confirmed: Confirmed;
@@ -385,15 +385,16 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   const writing = useRef(false);
   const listRequest = useRef(0);
   const workspaceRefresh = useRef<{ session: BrowserSession; request: number }>(null);
-  const invalidateWorkspaceRefresh = managed?.invalidateWorkspaceRefresh ?? (() => {
-    if (workspaceRefresh.current?.request === listRequest.current) ++listRequest.current;
-    workspaceRefresh.current = null;
+  const invalidateWorkspaceList = managed?.invalidateWorkspaceList ?? (() => {
+    if (!unifiedEnabled) return;
+    ++listRequest.current;
+    setDocumentList(previous => previous.kind === 'loading' ? { kind: 'error' } : previous);
   });
   function setSession(next: BrowserSession) {
     if (managed) managed.updateSession(next);
     else {
-      ++listRequest.current;
-      workspaceRefresh.current = null;
+      if (unifiedEnabled) invalidateWorkspaceList();
+      else ++listRequest.current;
       setOwnSession(next);
     }
   }
@@ -534,6 +535,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
 
   function acknowledge(revision:Confirmed['revision'], firstDocument?:string) {
     if (!unifiedEnabled) return;
+    invalidateWorkspaceList();
     const receipt={revision,firstDocument,date:Date.now()};
     if (managed) managed.acknowledge(receipt);
     else setLibraryReceipt(receipt);
@@ -542,7 +544,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   async function write(command: Command, reconcile = false) {
     if (writing.current || pageRead.current !== null || needsReauth || reauth === 'checking' || signingOut || receiptExpired
       || (reconcile ? pending !== command : pending !== null)) return;
-    invalidateWorkspaceRefresh();
+    invalidateWorkspaceList();
     writing.current = true;
     setRetryHeading(null);
     const sentDraft = reconcile ? submittedSiteDraft : siteDraft;
@@ -669,9 +671,9 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       setStatus('saved');
       setRecovered(reconcile);
     } catch {
+      invalidateWorkspaceList();
       setReceiptRecovery({ kind: 'unknown', command });
     } finally {
-      invalidateWorkspaceRefresh();
       writing.current = false;
     }
   }
@@ -679,7 +681,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
   async function verifyExpiredOperation(trigger: HTMLButtonElement) {
     if (receiptRecovery?.kind !== 'expired' || writing.current || pageRead.current !== null
       || needsReauth || reauth === 'checking' || signingOut) return;
-    invalidateWorkspaceRefresh();
+    invalidateWorkspaceList();
     writing.current = true;
     const startedWithFocus = document.activeElement === trigger;
     setCheckingRecovery(true);
@@ -696,12 +698,11 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
       if (proof.kind === 'committed') {
         if (receiptRecovery.command.op === CREATE_WEB_PAGE_PROJECT) setCreateTitle('');
         acknowledge(proof.revision, receiptRecovery.command.op === CREATE_WEB_PAGE_PROJECT ? proof.documentId : undefined);
-      }
+      } else invalidateWorkspaceList();
       void refreshDocuments(token, true);
     } catch {
       setRecoveryError(true);
     } finally {
-      invalidateWorkspaceRefresh();
       writing.current = false;
       setCheckingRecovery(false);
     }
@@ -1062,7 +1063,7 @@ function Pilot({ onSignedOut, managed }: { onSignedOut: () => void; managed?:Man
     feedback={<>{libraryFeedback}{authNotice}{reconciliation}{needsReauth && reauthorization}{recoveryFeedback}<ExpiredReceiptDrafts drafts={receiptDrafts} />{leaveDialog}</>} create={createFromLibrary}
     signOut={()=>{setLogoutError(false);setLeaving('logout')}} receipt={libraryReceipt}
     studio={(target,visible,projectName,back,close,report,acknowledgeReceipt)=><Pilot onSignedOut={onSignedOut}
-      managed={{target,visible,projectName,session,list:documentList,updateSession:setSession,back,close,report,acknowledge:acknowledgeReceipt,invalidateWorkspaceRefresh,
+      managed={{target,visible,projectName,session,list:documentList,updateSession:setSession,back,close,report,acknowledge:acknowledgeReceipt,invalidateWorkspaceList,
         receiptDrafts, saveReceiptDraft:draft=>{setReceiptDrafts(previous=>[...previous,draft]);void refreshDocuments(token,true);}}}/>}/>;
   if(!active && managed) return <StudioDocumentWorkspace actions={<div className="zs-row">
     <button className="z-button" type="button" disabled={libraryBlocked} onClick={managed.back}>В библиотеку</button>{logout}</div>}>
