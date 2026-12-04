@@ -1,14 +1,19 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { UsageLedger } from '../../server/ai/usage-ledger';
+import { createFakeBudgetProvider } from '../../server/ai/fake-provider';
+import { createPilotHeadingProposal, parseHeadingProposal, syntheticHeading } from '../../server/ai/pilot-heading';
+import { startCTestHttp, type CWebAsset } from '../../server/projects/c-test-http';
+import { CTestSessions } from '../../server/projects/c-test-sessions';
 import { WEB_PAGE_WORKSPACE_HTTP_SCOPE } from '../../server/projects/c-test-web-page-policy';
 import { expect, test, type Locator, type Page, type Request, type TestInfo } from '@playwright/test';
-import { provisionDevPassword } from './dev-password';
+import { createBrowserAccess } from './browser-access';
+import { createDevPasswordGate, provisionDevPassword } from './dev-password';
 import { HEADING_APPLY, HEADING_APPLY_PROFILE, HEADING_BUDGET_PROFILE, HEADING_BUDGET_STATUS_PROFILE, HEADING_BUDGET_STATUS_ROUTE, HEADING_PROPOSAL_PROFILE, HEADING_PROPOSAL_ROUTE } from '../../src/projects/heading-proposal.dto';
 import { WEB_PAGE_COMMAND_VERSION, WEB_PAGE_WORKSPACE_COMMAND_VERSION } from '../../src/projects/web-page-repository.dto';
 
@@ -3610,9 +3615,9 @@ async function openSitePreview(page: Page) {
 }
 
 async function holdNavigationRead(page: Page, documentId: string, failure = false, projectRevisionId?: string) {
-  let release = () => {}, started = () => {};
+  let release = () => {}, started = (_request: Request) => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const dispatched = new Promise<void>(resolve => { started = resolve; });
+  const dispatched = new Promise<Request>(resolve => { started = resolve; });
   const matches = (request: { url(): string; postDataJSON(): { documentId?: string; revision?: {id:string} } }) =>
     request.url().endsWith(navigationRead) && request.postDataJSON().documentId === documentId
     && (!projectRevisionId || request.postDataJSON().revision?.id === projectRevisionId);
@@ -3621,8 +3626,9 @@ async function holdNavigationRead(page: Page, documentId: string, failure = fals
   await page.route(pattern, async route => {
     if (intercepted || !matches(route.request())) { await route.fallback(); return; }
     intercepted = true;
-    started();
+    started(route.request());
     await gate;
+    if (route.request().failure()) return;
     if (failure) await route.fulfill({ status: 503, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY', outcome: 'NOT_ADMITTED' } });
     else await route.continue();
   });
@@ -4103,7 +4109,7 @@ for (const authFirst of [false, true]) {
   });
 }
 
-test('Studio resumes an interrupted first open and ignores the obsolete response', async ({page}) => {
+test('Studio resumes an interrupted first open after aborting the obsolete request', async ({page}) => {
   const children: Instance[] = [];
   try {
     await enter(page, await start(children, adoptionFlags));
@@ -4121,11 +4127,12 @@ test('Studio resumes an interrupted first open and ignores the obsolete response
     page.on('request', r => { if (/\/commands\/(create|add|save)-/.test(r.url())) writes.push(r.url()); });
     const delayed = await holdNavigationRead(page,receipt.document.documentId,true);
     await openAdopted(page,'Маршруты').click();
-    await delayed.dispatched;
+    const obsolete = await delayed.dispatched;
+    const aborted = page.waitForEvent('requestfailed', { predicate: request => request === obsolete });
     await studio.getByRole('button',{name:'В библиотеку'}).click();
     await libraryMain(page).getByRole('button',{name:'Продолжить проект Маршруты'}).press('Enter');
-    await expect(studio.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
-    await delayed.finish();
+    expect((await aborted).failure()?.errorText).toBe('net::ERR_ABORTED');
+    delayed.release();
     await expect(studio.getByTestId('pilot-revision')).toHaveText(receipt.document.revisionId);
     await expect(studio.getByRole('button',{name:'Повторить открытие'})).toHaveCount(0);
     await studio.getByRole('button',{name:'К Workspace'}).click();
@@ -4133,6 +4140,122 @@ test('Studio resumes an interrupted first open and ignores the obsolete response
     await expect(studio.getByRole('region',{name:'Canvas WebPage'})).toContainText('Черновик альбома');
     expect(writes).toEqual([]);
   } finally { await cleanup(children); }
+});
+
+test('switching Studio frees the server slot of a parked foreground read', async ({ page }, info) => {
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), 'zarya-read-cancellation-'));
+  const sessions = new CTestSessions();
+  const access = createBrowserAccess(sessions);
+  const verifier = join(directory, 'verifier.json');
+  const budgetId = randomUUID();
+  const usage = new UsageLedger(directory, { id: budgetId, cap: 10, reserve: 6 }, true);
+  const provider = createFakeBudgetProvider(directory, budgetId, true, syntheticHeading);
+  let server: Awaited<ReturnType<typeof startCTestHttp>> | undefined;
+  let announce = () => {}, release = () => {};
+  const entered = new Promise<void>(resolve => { announce = resolve; });
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  let holdNext = false;
+  try {
+    await provisionDevPassword(verifier, Buffer.from(fixturePassword));
+    const dist = join(dirname(program), 'dist-pilot');
+    const assets = new Map<string, CWebAsset>([['/', {
+      mediaType: 'text/html; charset=utf-8',
+      body: Buffer.from(readFileSync(join(dist, 'index.html'), 'utf8').replace('<html lang="ru">',
+        '<html lang="ru" data-unified-workspace="enabled" data-fake-ai="enabled" data-ai-budget="enabled">')),
+    }]]);
+    for (const name of readdirSync(join(dist, 'assets'))) {
+      const mediaType = name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css'
+        : name.endsWith('.woff2') ? 'font/woff2' : 'font/woff';
+      assets.set('/assets/' + name, { mediaType, body: readFileSync(join(dist, 'assets', name)) });
+    }
+    for (const icon of ['/ds/close-1.svg', '/icons/globe-01.svg']) {
+      assets.set(icon, { mediaType: 'image/svg+xml', body: readFileSync(join(dirname(program), '../../public', icon)) });
+    }
+    const runtime = server = await startCTestHttp({ sessions, beforeDispatch: async () => {
+      if (!holdNext) return;
+      holdNext = false;
+      announce();
+      await barrier;
+    }, webPageProfile: { assets, workspace: true, site: true, components: true,
+      browserAccess: { ...access, devPassword: { verify: createDevPasswordGate(verifier), grantOwner: access.grantOwner } },
+      headingProposal: { parse: parseHeadingProposal, propose: createPilotHeadingProposal({ ledger: usage, send: provider.send }),
+        budgetStatus: (account, projectId, operationId, confirmUnregistered) => usage.snapshot({ account, projectId }, operationId, confirmUnregistered) },
+    } });
+
+    await page.goto(runtime.url);
+    await submitPassword(page, 'Войти');
+    async function createPinned(title: string) {
+      const response = page.waitForResponse(item => item.url().endsWith('/commands/create-web-page-project-v1'));
+      await createAdopted(page, title);
+      return (await (await response).json()).result.receipt;
+    }
+    const a = await createPinned('Атлас очереди');
+    const b = await createPinned('Музей очереди');
+    await page.waitForLoadState('networkidle');
+    const writes: string[] = [], proposals: string[] = [], reads: string[] = [];
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (/\/commands\/(apply|create|add|save)-/.test(path)) writes.push(path);
+      if (path === HEADING_PROPOSAL_ROUTE) proposals.push(path);
+      if (path.endsWith(navigationRead)) reads.push(request.postDataJSON().projectId);
+    });
+    const rows = () => ['projects', 'revisions', 'web_documents', 'web_revisions', 'receipts', 'operation_status', 'audit']
+      .map(table => runtime.repository.database.prepare('SELECT count(*) AS n FROM ' + table).get()?.n);
+    const before = rows();
+    const studio = visibleStudio(page);
+    const matchRead = (request: Request, projectId: string) => request.url().endsWith(navigationRead) && request.postDataJSON().projectId === projectId;
+    const pinned = async (target: typeof a) => {
+      await expect(studio).toHaveAttribute('data-library-session', target.projectId);
+      await expect(studio.getByTestId('pilot-revision')).toHaveText(target.document.revisionId);
+      await expect(studio.getByTestId('pilot-digest')).toHaveText(target.document.sha256);
+      expect(JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue())).toEqual({
+        documentId: target.document.documentId, revision: target.revision,
+      });
+    };
+
+    holdNext = true;
+    const aRequest = page.waitForRequest(request => matchRead(request, a.projectId));
+    const cancelled = page.waitForEvent('requestfailed', { predicate: request => matchRead(request, a.projectId) });
+    await openAdopted(page, 'Атлас очереди').click();
+    await Promise.all([aRequest, entered]);
+    expect(runtime.stats()).toMatchObject({ active: 1, queued: 0 });
+    await studio.getByRole('button', { name: 'В библиотеку', exact: true }).press('Enter');
+    const bResponse = page.waitForResponse(response => matchRead(response.request(), b.projectId));
+    await openAdopted(page, 'Музей очереди').press('Enter');
+    // The test only releases A's server barrier in finally. B must finish while it is held.
+    const result = await bResponse;
+    expect({ status: result.status(), error: result.ok() ? null : (await result.json()).error },
+      'B must receive its pinned page while the A barrier is still closed').toEqual({ status: 200, error: null });
+    expect((await cancelled).failure()?.errorText).toBe('net::ERR_ABORTED');
+    await pinned(b);
+    await edit(page, 'Применено в Музее', 'Применённый черновик Музея');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённый черновик Музея');
+    await studio.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    await libraryMain(page).getByRole('button', { name: 'Продолжить проект Атлас очереди' }).press('Enter');
+    await pinned(a);
+    await expect(studio.getByRole('region', { name: 'Canvas WebPage' })).not.toContainText('Применённый черновик Музея');
+    await studio.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    await libraryMain(page).getByRole('button', { name: 'Продолжить проект Музей очереди' }).press('Enter');
+    await pinned(b);
+    await expect(studio.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Применённый черновик Музея');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый черновик Музея');
+    await expect.poll(() => runtime.stats().active + runtime.stats().queued).toBe(0);
+    expect(reads).toEqual([a.projectId, b.projectId, a.projectId]);
+    expect(rows()).toEqual(before);
+    expect(writes).toEqual([]);
+    expect(proposals).toEqual([]);
+    await budgetCounters(join(directory, 'volumes.json'), writes.length, info, 0);
+    await info.attach('foreground-slot', { body: JSON.stringify({
+      bStatus: result.status(), barrierReleased: false, aReadAborted: true, snapshotPreserved: true,
+      stats: runtime.stats(), readRequests: reads.length, writes: writes.length, proposals: proposals.length,
+    }), contentType: 'application/json' });
+  } finally {
+    release();
+    await server?.close();
+    usage.close(); provider.close();
+    if (server) for (const volume of [server.main, server.volume]) rmSync(volume.directory, { recursive: true });
+    rmSync(directory, { recursive: true });
+  }
 });
 
 test('Studio restores the pinned Preview route and document after repeated project switches', async ({page},info) => {
@@ -4528,7 +4651,7 @@ for (const refused of [true,false]) {
   });
 }
 
-test('Studio retries a historical first open after refusal and discards the older successful read', async ({page}) => {
+test('Studio retries a historical first open after refusal and aborts the obsolete request', async ({page}) => {
   const children: Instance[] = [];
   try {
     await enter(page,await start(children,adoptionFlags));
@@ -4549,7 +4672,8 @@ test('Studio retries a historical first open after refusal and discards the olde
     await lib.getByText('Открыть историческую ревизию',{exact:true}).click();
     await lib.getByLabel('Ссылка на ревизию').fill(ref);
     await lib.getByRole('button',{name:'Открыть ревизию',exact:true}).click();
-    await late.dispatched;
+    const obsolete = await late.dispatched;
+    const aborted = page.waitForEvent('requestfailed', { predicate: request => request === obsolete });
     await studio.getByRole('button',{name:'В библиотеку'}).click();
     let refuse = true;
     await page.route('**'+navigationRead, async route => {
@@ -4561,7 +4685,8 @@ test('Studio retries a historical first open after refusal and discards the olde
     await lib.getByRole('button',{name:'Продолжить проект Историческая ревизия'}).click();
     const retry = studio.getByRole('button',{name:'Повторить открытие'});
     await expect(retry).toBeEnabled();
-    await late.finish();
+    expect((await aborted).failure()?.errorText).toBe('net::ERR_ABORTED');
+    late.release();
     await expect(retry).toBeEnabled();
     await expect(studio.getByTestId('pilot-revision')).toHaveCount(0);
     await retry.press('Enter');
@@ -4576,6 +4701,285 @@ function listBarrier() {
   const ready = new Promise<void>(resolve => { release = resolve; });
   return { ready, release };
 }
+
+test('Workspace shares only the current pending background list across rapid Studio returns', async ({ page }, info) => {
+  const children: Instance[] = [];
+  const arrived = listBarrier(), deliver = listBarrier();
+  const a = 'Атлас обновлений', b = 'Музей обновлений';
+  try {
+    const server = await start(children, [...adoptionFlags, '--safe-apply', '--ai-budget-fake']);
+    await enter(page, server);
+    await createAdopted(page, a);
+    await createAdopted(page, b);
+    const lib = libraryMain(page), studio = visibleStudio(page);
+    const back = () => studio.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    const resume = (title: string) => lib.getByRole('button', { name: 'Продолжить проект ' + title, exact: true }).press('Enter');
+    async function pin() {
+      return {
+        locator: JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue()),
+        revision: await studio.getByTestId('pilot-revision').textContent(),
+        digest: await studio.getByTestId('pilot-digest').textContent(),
+      };
+    }
+    await openAdopted(page, a).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    const pinA = await pin();
+    await edit(page, 'Применено в Атласе');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст Атласа');
+    await back();
+    await page.waitForLoadState('networkidle');
+    await openAdopted(page, b).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    const pinB = await pin();
+    await edit(page, 'Применено в Музее');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст Музея');
+    await page.waitForLoadState('networkidle');
+
+    let lists = 0, writes = 0, proposals = 0;
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (/\/commands\/(apply|create|add|save)-/.test(path)) writes++;
+      if (path === HEADING_PROPOSAL_ROUTE) proposals++;
+    });
+    const busy = { status: 503, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY', outcome: 'UNKNOWN_OUTCOME' } };
+    let firstPending = true, refuseNext = false;
+    await page.route('**' + studioListPath, async route => {
+      lists++;
+      if (lists === 1) {
+        const reply = await route.fetch();
+        expect(reply.status()).toBe(200);
+        arrived.release();
+        await deliver.ready;
+        firstPending = false;
+        await route.fulfill({ response: reply });
+      } else if (firstPending || refuseNext) {
+        refuseNext = false;
+        await route.fulfill(busy);
+      } else await route.continue();
+    });
+    await back();
+    await arrived.ready;
+    await resume(a);
+    expect(await pin()).toEqual(pinA);
+    await expect(studio.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Применено в Атласе');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст Атласа');
+    await back();
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    deliver.release();
+    await page.waitForLoadState('networkidle');
+    expect(lists).toBe(1);
+    await expect(openAdopted(page, a)).toBeVisible();
+    await expect(lib.getByRole('alert')).toHaveCount(0);
+
+    await resume(b);
+    expect(await pin()).toEqual(pinB);
+    await expect(studio.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Применено в Музее');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст Музея');
+    refuseNext = true;
+    await back();
+    const retry = lib.getByRole('button', { name: 'Повторить', exact: true });
+    await expect(retry).toBeVisible();
+    expect(lists).toBe(2);
+    await retry.press('Enter');
+    await expect(openAdopted(page, a)).toBeVisible();
+    expect(lists).toBe(3);
+    expect(writes).toBe(0);
+    expect(proposals).toBe(0);
+    await budgetCounters(server.info.state, writes, info, 0);
+    writeFileSync(info.outputPath('workspace-refresh.json'), JSON.stringify({ lists, writes, proposals }, null, 2));
+  } finally { deliver.release(); await cleanup(children); }
+});
+
+for (const lateStatus of [200, 401]) test(`Workspace refresh after a Studio save rejects a prior list ending in ${lateStatus}`, async ({ page }, info) => {
+  const children: Instance[] = [];
+  const arrived = listBarrier(), deliver = listBarrier();
+  const before = 'Проект до сохранения', after = 'Проект после сохранения';
+  try {
+    const server = await start(children, adoptionFlags);
+    await enter(page, server);
+    await createAdopted(page, before);
+    const lib = libraryMain(page), studio = visibleStudio(page);
+    const back = () => studio.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    await openAdopted(page, before).press('Enter');
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    const pin = await studio.getByTestId('pilot-revision').textContent();
+    await page.waitForLoadState('networkidle');
+    let lists = 0, writes = 0;
+    page.on('request', request => { if (request.url().endsWith('/commands/save-web-page-v1')) writes++; });
+    await page.route('**' + studioListPath, async route => {
+      if (++lists !== 1) return route.continue();
+      const reply = await route.fetch();
+      expect(reply.status()).toBe(200);
+      arrived.release();
+      await deliver.ready;
+      if (lateStatus === 401) {
+        await route.fulfill({ status: 401, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_SESSION' } });
+      } else await route.fulfill({ response: reply });
+    });
+    await back();
+    await arrived.ready;
+    await lib.getByRole('button', { name: 'Продолжить проект ' + before, exact: true }).press('Enter');
+    await edit(page, after);
+    await studio.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+    await expect(studio.getByTestId('storage-status')).toHaveText('Сохранено');
+    await expect(studio.getByTestId('pilot-revision')).not.toHaveText(pin!);
+    await back();
+    await expect(openAdopted(page, after)).toBeVisible();
+    deliver.release();
+    await page.waitForLoadState('networkidle');
+    await expect(openAdopted(page, after)).toBeVisible();
+    await expect(openAdopted(page, before)).toHaveCount(0);
+    await expect(lib.getByText('Повторная авторизация', { exact: true })).toHaveCount(0);
+    expect(lists).toBe(2);
+    expect(writes).toBe(1);
+    writeFileSync(info.outputPath('workspace-save-refresh.json'), JSON.stringify({ lists, writes, lateStatus }, null, 2));
+  } finally { deliver.release(); await cleanup(children); }
+});
+
+for (const lateStatus of [200, 401]) for (const deliveryOrder of ['before next read', 'old first', 'fresh first']) {
+  test(`Workspace Retry and Save discard stale ${lateStatus} · ${deliveryOrder}`, async ({ page }, info) => {
+    const children: Instance[] = [];
+    const stale = listBarrier(), deliverStale = listBarrier();
+    const fresh = listBarrier(), deliverFresh = listBarrier();
+    const before = 'Архив до сохранения', after = 'Архив после сохранения';
+    const marker = 'x-zarya-list-delivery';
+    try {
+      const server = await start(children, [...adoptionFlags, '--safe-apply', '--ai-budget-fake']);
+      await enter(page, server);
+      await createAdopted(page, before);
+      const library = page.locator('.lib-frame'), studio = visibleStudio(page);
+      const retry = library.getByRole('button', { name: 'Повторить', exact: true });
+      const back = () => studio.getByRole('button', { name: 'К Workspace' }).press('Enter');
+      const resume = library.getByRole('button', { name: 'Продолжить проект ' + before, exact: true });
+      await openAdopted(page, before).press('Enter');
+      await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+      const original = JSON.parse(await studio.getByLabel('Ссылка на ревизию').inputValue());
+      await page.waitForLoadState('networkidle');
+      let lists = 0, writes = 0, proposals = 0;
+      page.on('request', request => {
+        const path = new URL(request.url()).pathname;
+        if (/\/commands\/(apply|create|add|save)-/.test(path)) writes++;
+        if (path === HEADING_PROPOSAL_ROUTE) proposals++;
+      });
+      await page.route('**' + studioListPath, async route => {
+        const call = ++lists;
+        if (call === 1) return route.fulfill({
+          status: 503, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY' },
+        });
+        if (call > 3) return route.continue();
+        const reply = await route.fetch();
+        expect(reply.status()).toBe(200);
+        const parked = call === 2;
+        (parked ? stale : fresh).release();
+        await (parked ? deliverStale : deliverFresh).ready;
+        const headers = { ...reply.headers(), [marker]: parked ? 'stale' : 'fresh' };
+        if (parked && lateStatus === 401) {
+          await route.fulfill({ status: 401, headers: { [marker]: 'stale' },
+            json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_SESSION' } });
+        } else await route.fulfill({ response: reply, headers });
+      });
+      async function deliver(kind: 'stale' | 'fresh') {
+        const delivered = page.waitForResponse(response => response.headers()[marker] === kind);
+        (kind === 'stale' ? deliverStale : deliverFresh).release();
+        const response = await delivered;
+        expect(response.status()).toBe(kind === 'stale' ? lateStatus : 200);
+        await response.finished();
+        await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      }
+      async function expectNoStaleEffect() {
+        // The root stays mounted while Studio is active, so check the hidden
+        // library before a later request can supersede an incorrectly applied reply.
+        await expect(library.locator('.lib-project-open[aria-label="Открыть проект ' + before + '"]')).toHaveCount(0, { timeout: 500 });
+        await expect(library.getByText('Повторная авторизация', { exact: true })).toHaveCount(0, { timeout: 500 });
+      }
+      await back();
+      await expect(retry).toBeVisible();
+      await retry.press('Enter');
+      await stale.ready;
+      await resume.press('Enter');
+      await edit(page, after);
+      const revision = studio.getByTestId('pilot-revision');
+      const oldRevision = await revision.textContent();
+      const oldDigest = await studio.getByTestId('pilot-digest').textContent();
+      await studio.getByRole('button', { name: 'Сохранить', exact: true }).press('Enter');
+      await expect(studio.getByTestId('storage-status')).toHaveText('Сохранено');
+      await expect(revision).not.toHaveText(oldRevision!);
+      await expect(studio.getByTestId('pilot-digest')).not.toHaveText(oldDigest!);
+      const saved = await studio.getByLabel('Ссылка на ревизию').inputValue();
+      expect(JSON.parse(saved)).toMatchObject({ documentId: original.documentId, revision: { projectId: original.revision.projectId } });
+      const savedRevision = await revision.textContent();
+      const savedDigest = await studio.getByTestId('pilot-digest').textContent();
+      await edit(page, 'Сохранён локальный черновик');
+      await studio.getByLabel(/^Основной текст/).fill('Неприменённый текст после Save');
+      if (deliveryOrder === 'before next read') {
+        await deliver('stale');
+        await expectNoStaleEffect();
+      }
+      await back();
+      await fresh.ready;
+      if (deliveryOrder === 'old first') {
+        await deliver('stale');
+        await expectNoStaleEffect();
+      }
+      await deliver('fresh');
+      await expect(openAdopted(page, after)).toBeVisible();
+      if (deliveryOrder === 'fresh first') await deliver('stale');
+      await expectNoStaleEffect();
+      await expect(openAdopted(page, after)).toBeVisible();
+      await resume.press('Enter');
+      await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(saved);
+      await expect(revision).toHaveText(savedRevision!);
+      await expect(studio.getByTestId('pilot-digest')).toHaveText(savedDigest!);
+      await expect(studio.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Сохранён локальный черновик');
+      await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённый текст после Save');
+      expect({ lists, writes, proposals }).toEqual({ lists: 3, writes: 1, proposals: 0 });
+      await budgetCounters(server.info.state, writes, info, 0);
+      writeFileSync(info.outputPath('workspace-retry-save.json'), JSON.stringify({ deliveryOrder, lateStatus, lists, writes, proposals }, null, 2));
+    } finally { deliverStale.release(); deliverFresh.release(); await cleanup(children); }
+  });
+}
+
+test('Workspace current Retry with an expired lease starts reauthorization and preserves the Studio pin', async ({ page }) => {
+  const pilot = await expiredPilot(adoptionFlags);
+  const title = 'Проект с истёкшей сессией списка';
+  try {
+    await enter(page, pilot.instance);
+    await createAdopted(page, title);
+    await openAdopted(page, title).press('Enter');
+    const studio = visibleStudio(page), library = libraryMain(page);
+    await expect(studio.getByTestId('pilot-revision')).not.toBeEmpty();
+    const pin = await studio.getByLabel('Ссылка на ревизию').inputValue();
+    const revision = await studio.getByTestId('pilot-revision').textContent();
+    const digest = await studio.getByTestId('pilot-digest').textContent();
+    await edit(page, 'Локальные правки в прежней сессии');
+    await studio.getByLabel(/^Основной текст/).fill('Неприменённые правки в прежней сессии');
+    await page.waitForLoadState('networkidle');
+    let writes = 0;
+    page.on('request', request => {
+      if (/\/commands\/(apply|create|add|save)-/.test(request.url())) writes++;
+    });
+    await page.route('**' + studioListPath, route => route.fulfill({
+      status: 503, json: { scope: WEB_PAGE_WORKSPACE_HTTP_SCOPE, error: 'C_CAPACITY' },
+    }), { times: 1 });
+    await studio.getByRole('button', { name: 'К Workspace' }).press('Enter');
+    const retry = library.getByRole('button', { name: 'Повторить', exact: true });
+    await expect(retry).toBeVisible();
+    await pilot.expire();
+    const denied = page.waitForResponse(response => response.url().endsWith(studioListPath));
+    await retry.press('Enter');
+    expect((await denied).status()).toBe(401);
+    await library.getByText('Повторная авторизация', { exact: true }).press('Enter');
+    await reauthorize(page, pilot.instance);
+    await expect(openAdopted(page, title)).toBeVisible();
+    await library.getByRole('button', { name: 'Продолжить проект ' + title, exact: true }).press('Enter');
+    await expect(studio.getByLabel('Ссылка на ревизию')).toHaveValue(pin);
+    await expect(studio.getByTestId('pilot-revision')).toHaveText(revision!);
+    await expect(studio.getByTestId('pilot-digest')).toHaveText(digest!);
+    await expect(studio.getByRole('region', { name: 'Canvas WebPage' })).toContainText('Локальные правки в прежней сессии');
+    await expect(studio.getByLabel(/^Основной текст/)).toHaveValue('Неприменённые правки в прежней сессии');
+    expect(writes).toBe(0);
+  } finally { await pilot.close(); }
+});
 
 for (const lateStatus of [503, 200]) {
   test('Studio document list ignores a parked read ending in ' + lateStatus, async ({page,browser},info)=>{
